@@ -631,31 +631,35 @@ starts above that:
    exhaustion; async callers should use `generate_async()`.
 
 **Claims are published as a unit.** A claim is the tuple (machine ID, fencing
-token, seed, claim number, wall-clock self-poison deadline, confirmed
-high-water mark), where the claim number is a local counter that increments on
-every claim. It cannot be keyed on the fencing token, which two
+token, seed, generator, claim number, wall-clock self-poison deadline,
+confirmed high-water mark), where the claim number is a local counter that
+increments on every claim. It cannot be keyed on the fencing token, which two
 claims can in principle share (§5), nor on the machine ID, which a re-claim
 can repeat. The lease publishes each claim as one object (immutable machine
-ID, token, seed and number; the deadline, which verified heartbeats extend,
-and the high-water mark are atomics inside it), so no reader can pair a new
-machine ID with an old seed. Readers check only the claim number on the hot
-path:
+ID, token, seed and number; the claim's one generator, built with its machine
+ID, the lease's epoch and the seed applied when the claim is created; the
+deadline, which verified heartbeats extend, and the high-water mark are
+atomics inside it), so no reader can pair a new machine ID with an old seed,
+and every handle to a claim issues from the same generator. Readers check
+only the claim number on the hot path:
 
-- **`PgIdGenerator`** pairs its inner generator with the claim it was built
-  from, rebuilds it whenever the claim number changes, and confirms each ID
-  against that paired claim. Without the rebuild, a holder whose lease was
-  stolen, and which re-claims the *same* machine ID after the thief released
-  it gracefully, would keep its stale generator and never see the thief's
-  floor. When the new claim has the same machine ID, the seed also takes the
-  old inner generator's `issued_through()` into account; `GREATEST` would
-  cover it anyway, but this keeps the in-process state monotonic too.
+- **`PgIdGenerator`** follows the lease's current claim, switching whenever
+  the claim number changes, issues from that claim's generator, and confirms
+  each ID against that claim. Following by claim number matters: a holder
+  whose lease was stolen, and which re-claims the *same* machine ID after the
+  thief released it gracefully, would otherwise keep issuing under the stale
+  claim and never see the thief's floor. When the lease creates a claim with
+  the same machine ID as the previous one, the new claim's generator is also
+  seeded above the previous generator's `issued_through()`; `GREATEST` would
+  cover it anyway, but this keeps the in-process state monotonic too. That
+  value seeds only the generator: the claim's seed, which confirmation and
+  the high-water mark use, stays as step 2 computes it, because the previous
+  generator may have stamped windows that failed confirmation.
 - **A bare lease** exposes the claim as `claim() -> LeaseClaim` (and the
   bare counter as `claim_number()`, for the hot-path check). Its contract:
-  take your generator from the current `LeaseClaim` (which builds one with the
-  claim's machine ID, the lease's epoch and the seed applied), rebuild it
-  whenever the claim number changes, and pass
-  every ID through `confirm(&claim, id)` before using it, with the claim the
-  generator was built from.
+  issue from the current claim's generator, take the claim again whenever the
+  claim number changes, and pass every ID through `confirm(&claim, id)` with
+  the claim whose generator stamped it.
 
 **How long the successor waits.** Usually not at all. With agreeing clocks it
 waits at most the rest of one window, and only when it claims straight after a
@@ -780,13 +784,13 @@ lease's contract requires (§6.5). Confirmation passes only if:
 4. the ID carries the claim's machine ID, and its window lies **after the
    claim's seed**.
 
-Condition 4 is cheap insurance for bare leases: every correctly built
-generator passes it, and it rejects a generator built without the seed, or for
+Condition 4 is cheap insurance for bare leases: the claim's own generator
+passes it, and it rejects a generator built by hand without the seed, or for
 the wrong machine ID, which would otherwise pass 1–3 and repeat a
 predecessor's IDs. (A generator built with a different epoch from the lease's
 fails condition 3 or 4, or at worst overstates the floor, unless the epochs
-differ by only seconds; `LeaseClaim` hands out a built
-generator rather than a builder, so the epoch cannot be changed by accident.)
+differ by only seconds; `LeaseClaim` hands out its one generator, already
+built, so the epoch cannot be changed by accident.)
 Because condition 3 rejects the window *containing* the deadline, generation
 effectively stops up to one window before the deadline; that is fail-closed.
 
@@ -923,29 +927,26 @@ generator.is_poisoned();             // observability
 //        the handoff floor
 ```
 
-A bare lease, for callers that build their own generator (§6.5):
+A bare lease, for callers that issue IDs from its claims themselves (§6.5):
 
 ```rust
 let lease = PgMachineIdLease::builder(pool).build().await?;
-let mut claim = lease.claim();                       // LeaseClaim: a handle to the current claim
-let mut generator = claim.generator();               // machine ID, epoch and seed applied
 
-// For each ID: rebuild on a new claim, generate, then confirm before use.
-if lease.claim_number() != claim.number() {
-    claim = lease.claim();
-    generator = claim.generator();
-}
-let id = lease.confirm(&claim, generator.generate()?)?;   // Err: discard and retry
+// For each ID: take the current claim, issue from its generator, then confirm
+// against that claim before use.
+let claim = lease.claim();                           // LeaseClaim: a handle to the current claim
+let id = lease.confirm(&claim, claim.generator().generate()?)?;   // Err: discard and retry
 
 drop(lease);   // releases with the highest confirmed window as the floor
 ```
 
 `PgMachineIdLeaseBuilder::epoch(Epoch)` sets the ID space's epoch (default
 `Epoch::DEFAULT`), which confirmation needs. `LeaseClaim` (a cheap handle to
-one claim: immutable identity, live deadline and high-water mark):
-`machine_id()`, `number() -> u64` (local claim counter), `issued_through() ->
-Option<u64>` (the seed), `generator() -> IdGenerator` (machine ID, epoch and
-seed applied). `PgMachineIdLease::confirm(&LeaseClaim, Id) -> Result<Id,
+one claim: immutable identity, its generator, live deadline and high-water
+mark): `machine_id()`, `number() -> u64` (local claim counter),
+`issued_through() -> Option<u64>` (the seed), `generator() -> &IdGenerator`
+(the claim's one generator, with machine ID, epoch and seed applied, shared by
+every handle to the claim). `PgMachineIdLease::confirm(&LeaseClaim, Id) -> Result<Id,
 PgGenerateError>`: `ClockSkew` if skew-poisoned, otherwise
 `MachineIdLeaseLost` for any failed condition (§6.6).
 

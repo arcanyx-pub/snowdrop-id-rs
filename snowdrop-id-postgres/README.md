@@ -72,12 +72,12 @@ issued in its last windows.
   5 s. Claims and heartbeats check it: `build()` fails with
   `PgLeaseError::ClockSkew`, and a running generator returns
   `PgGenerateError::ClockSkew` until the clocks agree again.
-- **Bare leases.** If you build your own generator from a `PgMachineIdLease`,
-  take it from `lease.claim().generator()`, rebuild it when
-  `lease.claim_number()` changes, and pass every ID through
-  `lease.confirm(&claim, id)` before using it. Build exactly one generator per
-  claim and share it; two generators from one claim issue identical IDs, which
-  `confirm` cannot tell apart.
+- **Bare leases.** To issue IDs from a `PgMachineIdLease` yourself, issue from
+  the current claim's generator and confirm every ID against that claim before
+  using it: `let claim = lease.claim();`, then
+  `lease.confirm(&claim, claim.generator().generate()?)?`. Every handle to a
+  claim shares its one generator, so this is safe per request and across
+  threads; take the claim again whenever `lease.claim_number()` changes.
 
 See
 [`docs/pg-machine-id-leasing.md`](https://github.com/arcanyx-pub/snowdrop-id-rs/blob/main/docs/pg-machine-id-leasing.md)
