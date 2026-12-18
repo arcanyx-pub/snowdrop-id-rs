@@ -678,12 +678,20 @@ async fn release_once(
     Ok(())
 }
 
+/// The delay before a fresh claim's first heartbeat, counted from the claim's
+/// `t0` like its deadlines, so time spent after the claim statement (such as
+/// `build()`'s re-samples) cannot push the heartbeat past them.
+fn first_heartbeat_after(t0: Anchor) -> Duration {
+    FIRST_HEARTBEAT_DELAY.saturating_sub(t0.mono.elapsed())
+}
+
 /// The background lease task: heartbeats on a schedule, self-heals a lost lease
 /// by re-claiming, and lets transient errors fall through to age-based poison.
-async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>) {
+/// The first heartbeat comes after `first`.
+async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>, first: Duration) {
     let heartbeat = heartbeat_sql(&table);
     let claim_sql = claim_sql(&table);
-    let mut next = FIRST_HEARTBEAT_DELAY;
+    let mut next = first;
     loop {
         tokio::time::sleep(next).await;
         let claim = shared.current();
@@ -706,10 +714,10 @@ async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>) {
             Ok(None) => {
                 // The lease was stolen (fencing token rotated).
                 claim.lost.store(true, Ordering::Release);
-                reacquire(&pool, &claim_sql, &shared, claim.number + 1).await;
+                let t0 = reacquire(&pool, &claim_sql, &shared, claim.number + 1).await;
                 // A fresh claim is only valid for the bootloop grace (and an
                 // unverified one not at all), so heartbeat again promptly.
-                FIRST_HEARTBEAT_DELAY
+                first_heartbeat_after(t0)
             }
         };
     }
@@ -718,8 +726,9 @@ async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>) {
 /// Re-claims any free machine ID after a lost lease, retrying until one is
 /// free, and publishes it as claim `number`. A claim whose clock sample is not
 /// verified is kept but poisoned with `ClockSkew`, and records no deadline, so
-/// it issues nothing until a heartbeat verifies the clock (docs §6.6).
-async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared, number: u64) {
+/// it issues nothing until a heartbeat verifies the clock (docs §6.6). Returns
+/// the claim's `t0`.
+async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared, number: u64) -> Anchor {
     loop {
         match claim_once(pool, claim_sql).await {
             Ok(ClaimOutcome::Got(claimed)) => {
@@ -735,7 +744,7 @@ async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared, number:
                         shared.publish(claim);
                     }
                 }
-                return;
+                return claimed.t0;
             }
             // Not seeded, exhausted, or a transient error: stay poisoned, retry.
             Ok(ClaimOutcome::NotSeeded) | Ok(ClaimOutcome::Exhausted) | Err(_) => {
@@ -1097,6 +1106,7 @@ impl PgMachineIdLeaseBuilder {
             self.pool.clone(),
             table.clone(),
             Arc::clone(&shared),
+            first_heartbeat_after(claimed.t0),
         ));
         Ok(PgMachineIdLease {
             shared,
