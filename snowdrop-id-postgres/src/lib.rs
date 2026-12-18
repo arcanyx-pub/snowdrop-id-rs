@@ -810,6 +810,10 @@ async fn verify_claim_sample(pool: &PgPool, first: Sample) -> Result<(), PgLease
 /// # Ok(())
 /// # }
 /// ```
+///
+/// Build exactly one generator per claim and share it among everything that
+/// issues under that claim; never call [`LeaseClaim::generator`] per thread or
+/// per request. Two generators from one claim issue identical IDs.
 pub struct PgMachineIdLease {
     shared: Arc<LeaseShared>,
     pool: PgPool,
@@ -867,6 +871,10 @@ impl PgMachineIdLease {
     /// tolerance, otherwise [`PgGenerateError::MachineIdLeaseLost`]; if
     /// [`claim_number`](Self::claim_number) has changed, rebuild the generator
     /// from the new claim and retry.
+    ///
+    /// It does not check which generator stamped the ID: two generators built
+    /// from the same claim issue identical IDs and both pass, so build only
+    /// one per claim.
     pub fn confirm(&self, claim: &LeaseClaim, id: Id) -> Result<Id, PgGenerateError> {
         self.shared.confirm(&claim.0, id)
     }
@@ -884,9 +892,10 @@ impl PgMachineIdLease {
     /// their own migrations rather than
     /// [`auto_provision`](PgMachineIdLeaseBuilder::auto_provision). Re-running
     /// it upgrades a table created by an older version (`ALTER TABLE … ADD
-    /// COLUMN IF NOT EXISTS`, which needs the role to own the table). Run it
-    /// once — it is not concurrency-safe (`auto_provision` is) — and pair it
-    /// with [`seeding_sql`](Self::seeding_sql). Use
+    /// COLUMN IF NOT EXISTS`), so the role running it must own the table, even
+    /// when there is nothing to add. Run it once — it is not concurrency-safe
+    /// (`auto_provision` is) — and pair it with
+    /// [`seeding_sql`](Self::seeding_sql). Use
     /// [`schema_sql_with_schema`](Self::schema_sql_with_schema) for a custom schema.
     pub fn schema_sql() -> &'static str {
         SCHEMA_SQL
@@ -916,10 +925,12 @@ impl PgMachineIdLease {
 impl Drop for PgMachineIdLease {
     fn drop(&mut self) {
         self.task.abort();
-        // Best-effort fenced release so the machine ID is reusable at once,
-        // carrying the highest confirmed window as the next holder's floor
-        // (docs §4.4). If it never lands, the row's deadline frees it, and the
-        // deadline gap separates the next holder instead.
+        // Best-effort fenced release so the machine ID is normally reusable at
+        // once, carrying the highest confirmed window as the next holder's
+        // floor (a floor far ahead of the database clock parks the row until
+        // that clock reaches it; docs §4.4). If it never lands, the row's
+        // deadline frees it, and the deadline gap separates the next holder
+        // instead.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let pool = self.pool.clone();
             let sql = release_sql(&self.table);
@@ -982,6 +993,11 @@ impl LeaseClaim {
     ///
     /// Its first ID may wait for the seed's window to pass (normally not at
     /// all, at most about a window after a handoff between agreeing clocks).
+    ///
+    /// Each call builds a new, independent generator. Call it once per claim
+    /// and share the result among everything issuing under the claim: two
+    /// generators from one claim issue identical IDs, which
+    /// [`confirm`](PgMachineIdLease::confirm) cannot tell apart.
     pub fn generator(&self) -> IdGenerator {
         self.generator_through(self.0.seed_ms)
     }

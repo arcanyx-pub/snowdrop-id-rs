@@ -16,7 +16,8 @@ use crate::machine::MachineId;
 ///
 /// Per SPEC §5, the generator holds its last-used timestamp if the wall
 /// clock steps backwards, and waits out the (rare) exhaustion of the 22-bit
-/// sequence within one 1024 ms window.
+/// sequence within one 1024 ms window — and, when seeded with
+/// [`issued_through`](IdGeneratorBuilder::issued_through), the seed's window.
 pub struct IdGenerator<C: Clock = SystemClock> {
     machine_id: MachineId,
     epoch: Epoch,
@@ -78,9 +79,11 @@ impl<C: Clock> IdGenerator<C> {
     /// Generates the next ID without ever blocking.
     ///
     /// Returns [`TryGenerateError::SequenceExhausted`] if more than 2²² IDs
-    /// were issued in the current 1024 ms window (retry after the window
-    /// ends), and [`TryGenerateError::EpochExhausted`] once the 31-bit
-    /// timestamp field overflows (permanent).
+    /// were issued in the current 1024 ms window, or the window is at or
+    /// before one marked used by
+    /// [`issued_through`](IdGeneratorBuilder::issued_through) (retry after
+    /// the reported wait), and [`TryGenerateError::EpochExhausted`] once the
+    /// 31-bit timestamp field overflows (permanent).
     pub fn try_generate(&self) -> Result<Id, TryGenerateError> {
         loop {
             let now_ms = self.clock.unix_ms();
@@ -127,10 +130,13 @@ impl<C: Clock> IdGenerator<C> {
 
     /// Generates the next ID, sleeping through sequence exhaustion.
     ///
-    /// The only blocking case is more than 2²² IDs in one 1024 ms window
-    /// (a sustained ~4M IDs/s), where it sleeps until the window ends —
-    /// less than 1.024 s unless the clock is being held (SPEC §5.3). Errors
-    /// only when the timestamp field is permanently exhausted.
+    /// It blocks in two cases, sleeping until the clock enters a usable
+    /// window: more than 2²² IDs in one 1024 ms window (a sustained ~4M
+    /// IDs/s), which costs less than 1.024 s unless the clock is being held
+    /// (SPEC §5.3); and, for a generator seeded with
+    /// [`issued_through`](IdGeneratorBuilder::issued_through), until the clock
+    /// passes the seed's window. Errors only when the timestamp field is
+    /// permanently exhausted.
     pub fn generate(&self) -> Result<Id, GenerateError> {
         loop {
             match self.try_generate() {
@@ -146,8 +152,8 @@ impl<C: Clock> IdGenerator<C> {
     }
 
     /// Generates the next ID, awaiting instead of blocking the thread on
-    /// sequence exhaustion. Semantics are otherwise identical to
-    /// [`generate`](Self::generate).
+    /// sequence exhaustion or a seed's window. Semantics are otherwise
+    /// identical to [`generate`](Self::generate).
     #[cfg(feature = "tokio")]
     pub async fn generate_async(&self) -> Result<Id, GenerateError> {
         loop {
