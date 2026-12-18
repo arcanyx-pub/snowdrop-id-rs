@@ -84,11 +84,16 @@ let id = generator.generate()?;
 
 The generator refuses to issue IDs (`PgGenerateError::MachineIdLeaseLost`)
 whenever it cannot prove its lease is still held, so a machine ID is never
-used by two live workers at once. The lease table
+used by two live workers at once. A released machine ID carries a floor to
+its next holder, whose first ID may wait for the next 1024 ms window so it
+never repeats the previous holder's IDs; async callers should use
+`generate_async()`. Each host's clock must agree with the database's within
+5 s, or leasing fails with `ClockSkew`. The lease table
 (`public.snowdrop_machine_id_leases` by default) must already exist — run
 `PgMachineIdLease::schema_sql()` + `seeding_sql()` in your migrations, or opt
 into automatic creation with `PgIdGenerator::builder(pool).auto_provision(true)`.
 A dedicated, isolated ID space goes in its own `schema_name("…")`. See
+[the crate README](snowdrop-id-postgres/README.md) for upgrading and
 [the design doc](docs/pg-machine-id-leasing.md) for the full rationale.
 
 ### Feature flags

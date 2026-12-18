@@ -1,7 +1,7 @@
 # Design: Postgres machine-ID leasing (`PgIdGenerator`)
 
 **Status:** Implemented in v0.2.0; relocated to its own crate in v0.3.0;
-handoff floor and clock-skew guard (§6.5–§6.6) designed for v0.4.0
+handoff floor and clock-skew guard (§6.5–§6.6) implemented in v0.4.0
 **Crate:** `snowdrop-id-postgres`
 **Scope:** `snowdrop-id-postgres/src/lib.rs`
 
