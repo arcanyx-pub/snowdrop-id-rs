@@ -47,6 +47,7 @@ impl IdGenerator<SystemClock> {
             machine_id,
             epoch: Epoch::DEFAULT,
             clock: SystemClock,
+            issued_through: None,
         }
     }
 }
@@ -60,6 +61,18 @@ impl<C: Clock> IdGenerator<C> {
     /// The epoch this generator measures timestamps from.
     pub fn epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    /// The last Unix millisecond of the latest window this generator has
+    /// issued in or was seeded with (see
+    /// [`IdGeneratorBuilder::issued_through`]); `None` if neither.
+    pub fn issued_through(&self) -> Option<u64> {
+        let state = self.state.load(Ordering::Acquire);
+        if state == STATE_EMPTY {
+            return None;
+        }
+        let (last_ts, _) = unpack(state);
+        Some(self.epoch.unix_ms() + ((last_ts + 1) << 10) - 1)
     }
 
     /// Generates the next ID without ever blocking.
@@ -166,6 +179,7 @@ pub struct IdGeneratorBuilder<C: Clock = SystemClock> {
     machine_id: MachineId,
     epoch: Epoch,
     clock: C,
+    issued_through: Option<u64>,
 }
 
 impl<C: Clock> IdGeneratorBuilder<C> {
@@ -181,16 +195,43 @@ impl<C: Clock> IdGeneratorBuilder<C> {
             machine_id: self.machine_id,
             epoch: self.epoch,
             clock,
+            issued_through: self.issued_through,
         }
+    }
+
+    /// Declares that IDs may already exist in every window up to and
+    /// including the one containing `unix_ms`, so the generator issues only
+    /// in later windows — waiting, like sequence exhaustion (SPEC §5.4), until
+    /// the clock enters one. Use it to persist a high-water mark across
+    /// restarts (SPEC §5.3) or to hand a machine ID from one holder to the
+    /// next.
+    ///
+    /// An instant before the epoch marks window 0 as used; one past the last
+    /// representable window clamps to it, so the generator reports
+    /// [`EpochExhausted`](TryGenerateError::EpochExhausted) once the clock
+    /// gets there.
+    pub fn issued_through(mut self, unix_ms: u64) -> IdGeneratorBuilder<C> {
+        self.issued_through = Some(unix_ms);
+        self
     }
 
     /// Builds the generator.
     pub fn build(self) -> IdGenerator<C> {
+        // A seeded window is stored as exhausted, a state the SPEC §5.2
+        // algorithm can reach by itself; it is resolved here because the
+        // epoch may be set after `issued_through`.
+        let state = match self.issued_through {
+            None => STATE_EMPTY,
+            Some(unix_ms) => {
+                let window = (unix_ms.saturating_sub(self.epoch.unix_ms()) >> 10).min(TS_MASK);
+                pack(window, SEQ_MASK)
+            }
+        };
         IdGenerator {
             machine_id: self.machine_id,
             epoch: self.epoch,
             clock: self.clock,
-            state: AtomicU64::new(STATE_EMPTY),
+            state: AtomicU64::new(state),
         }
     }
 }
@@ -421,6 +462,119 @@ mod tests {
             }
         }
         assert_eq!(all.len(), threads * per_thread);
+    }
+
+    fn seeded_generator(unix_ms: u64) -> (IdGenerator<MockClock>, MockClock) {
+        let clock = MockClock::default();
+        clock.set(Epoch::DEFAULT.unix_ms());
+        let generator = IdGenerator::builder(mid(0))
+            .issued_through(unix_ms)
+            .clock(clock.clone())
+            .build();
+        (generator, clock)
+    }
+
+    #[test]
+    fn issued_through_is_none_until_used() {
+        let (generator, clock) = mock_generator(0);
+        assert_eq!(generator.issued_through(), None);
+        clock.set(Epoch::DEFAULT.unix_ms() + 3 * 1024 + 7);
+        generator.try_generate().unwrap();
+        // Last millisecond of window 3.
+        assert_eq!(
+            generator.issued_through(),
+            Some(Epoch::DEFAULT.unix_ms() + 4 * 1024 - 1)
+        );
+    }
+
+    #[test]
+    fn seed_waits_out_its_window() {
+        let base = Epoch::DEFAULT.unix_ms();
+        let (generator, clock) = seeded_generator(base + 5 * 1024 + 100);
+        assert_eq!(generator.issued_through(), Some(base + 6 * 1024 - 1));
+
+        // Before and inside the seeded window, nothing is issued.
+        clock.set(base + 2 * 1024);
+        assert_eq!(
+            generator.try_generate(),
+            Err(TryGenerateError::SequenceExhausted {
+                retry_after: Duration::from_millis(4 * 1024)
+            })
+        );
+        clock.set(base + 6 * 1024 - 1);
+        assert_eq!(
+            generator.try_generate(),
+            Err(TryGenerateError::SequenceExhausted {
+                retry_after: Duration::from_millis(1)
+            })
+        );
+
+        // The next window starts fresh.
+        clock.set(base + 6 * 1024);
+        let id = generator.try_generate().unwrap();
+        assert_eq!((id.timestamp(), id.sequence()), (6, 0));
+        assert_eq!(generator.issued_through(), Some(base + 7 * 1024 - 1));
+    }
+
+    #[test]
+    fn seed_in_the_past_does_not_delay() {
+        let base = Epoch::DEFAULT.unix_ms();
+        let (generator, clock) = seeded_generator(base + 1024);
+        clock.set(base + 9 * 1024);
+        let id = generator.try_generate().unwrap();
+        assert_eq!((id.timestamp(), id.sequence()), (9, 0));
+    }
+
+    #[test]
+    fn seed_before_epoch_marks_window_zero() {
+        let (generator, clock) = seeded_generator(5);
+        assert_eq!(
+            generator.issued_through(),
+            Some(Epoch::DEFAULT.unix_ms() + 1023)
+        );
+        clock.set(Epoch::DEFAULT.unix_ms() + 10);
+        assert!(matches!(
+            generator.try_generate(),
+            Err(TryGenerateError::SequenceExhausted { .. })
+        ));
+        clock.set(Epoch::DEFAULT.unix_ms() + 1024);
+        assert_eq!(generator.try_generate().unwrap().timestamp(), 1);
+    }
+
+    #[test]
+    fn seed_past_last_window_clamps_to_it() {
+        let last_window_start = Epoch::DEFAULT.unix_ms() + (TS_MASK << 10);
+        let (generator, clock) = seeded_generator(u64::MAX);
+        assert_eq!(generator.issued_through(), Some(last_window_start + 1023));
+
+        clock.set(last_window_start);
+        assert!(matches!(
+            generator.try_generate(),
+            Err(TryGenerateError::SequenceExhausted { .. })
+        ));
+        clock.set(last_window_start + 1024);
+        assert_eq!(
+            generator.try_generate(),
+            Err(TryGenerateError::EpochExhausted)
+        );
+    }
+
+    #[test]
+    fn seed_is_resolved_against_the_final_epoch() {
+        // `.epoch()` after `.issued_through()` still applies to the seed.
+        let epoch = Epoch::from_unix_ms(Epoch::DEFAULT.unix_ms() + 100 * 1024);
+        let clock = MockClock::default();
+        let generator = IdGenerator::builder(mid(0))
+            .issued_through(epoch.unix_ms() + 2 * 1024)
+            .epoch(epoch)
+            .clock(clock.clone())
+            .build();
+        assert_eq!(
+            generator.issued_through(),
+            Some(epoch.unix_ms() + 3 * 1024 - 1)
+        );
+        clock.set(epoch.unix_ms() + 3 * 1024);
+        assert_eq!(generator.try_generate().unwrap().timestamp(), 3);
     }
 
     #[test]
