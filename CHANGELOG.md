@@ -24,7 +24,8 @@ Notable changes to the `snowdrop-id`, `snowdrop-id-cli`, and
 - Clock-skew guard: leasing fails with `ClockSkew` while a host's clock is
   more than 5 s off the database's ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13)).
 - Bare-lease claims with per-ID confirmation (`PgMachineIdLease::claim`,
-  `confirm`), and `issued_through` seeding in the core `IdGenerator` ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13)).
+  `confirm`), and `issued_through` seeding in the core `IdGenerator` ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13),
+  [#14](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/14)).
 
 ## [0.3.0] - 2026-07-16
 
