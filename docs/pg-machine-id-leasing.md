@@ -347,8 +347,11 @@ RETURNING (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS db_now_ms;  
 re-claims a fresh machine ID. A row returned ⇒ the row is renewed, and the skew
 check (§6.6) on `db_now_ms` decides what the worker records:
 
-- **Verified:** record a new local expiry, anchored at the worker's `t0` (§6);
-  clear any skew poison; next heartbeat after the full interval.
+- **Verified:** once the transaction's `COMMIT` succeeds (the row returned by
+  `RETURNING` is not yet durable), record a new local expiry, anchored at the
+  worker's `t0` (§6); clear any skew poison; next heartbeat after the full
+  interval. If the `COMMIT` fails, the renewal rolled back: treat it as a
+  transient error and record nothing.
 - **Skewed:** the lease is still held (the database renewed it), but the worker
   records **no** local expiry and poisons generation with
   `PgGenerateError::ClockSkew` until a later sample is verified. The next
@@ -484,8 +487,11 @@ Two clocks are in play, and separating them is what makes this correct:
 Safety reduces to one inequality:
 
 ```
-self_poison_after  +  clock_skew_budget  +  generation_in_flight  <  reclaim_ttl
+self_poison_after  +  2 × max_clock_skew  +  one window  ≤  reclaim_ttl
 ```
+
+(§6.4 derives it, as invariants 3 and 4. Confirmation, §6.6, judges each ID by
+its value, so no term for generation in flight is needed.)
 
 We guarantee it structurally by **deriving** the self-poison threshold rather
 than exposing it: `self_poison_after = reclaim_ttl − poison_margin`.
@@ -643,10 +649,11 @@ path:
   floor. When the new claim has the same machine ID, the seed also takes the
   old inner generator's `issued_through()` into account; `GREATEST` would
   cover it anyway, but this keeps the in-process state monotonic too.
-- **A bare lease** exposes the snapshot as `claim() -> LeaseClaim` (and the
+- **A bare lease** exposes the claim as `claim() -> LeaseClaim` (and the
   bare counter as `claim_number()`, for the hot-path check). Its contract:
-  build your generator from the current `LeaseClaim` (which produces a seeded
-  `IdGeneratorBuilder`), rebuild it whenever the claim number changes, and pass
+  take your generator from the current `LeaseClaim` (which builds one with the
+  claim's machine ID, the lease's epoch and the seed applied), rebuild it
+  whenever the claim number changes, and pass
   every ID through `confirm(&claim, id)` before using it, with the claim the
   generator was built from.
 
@@ -744,9 +751,9 @@ earlier, never later.
 
 | Sample | Verified | Skewed | Inconclusive |
 |---|---|---|---|
-| Claim in `build()` | Record the local expiry (bootloop self-poison, anchored at the claim's `t0`) and proceed. | Release the row at once — awaited, and the claim's only release, since no lease object exists yet to release it again on `Drop` — writing no floor (§4.4); return `PgLeaseError::ClockSkew`. Failing fast surfaces the fault at deploy time. | Re-sample with a bracketed `SELECT clock_timestamp()`, up to 3 times; if never verified, treat as skewed. A re-sample only verifies the clock: the expiry is still anchored at the *claim's* `t0` and the seed still uses the claim's `db_now_ms`, because invariant 4 measures from the claim's write. |
-| Background re-claim after a lost lease | Record the local expiry (bootloop self-poison, anchored at the claim's `t0`); clear the poison. | Keep the row; poison generation with `PgGenerateError::ClockSkew`; the first heartbeat (20 s) re-checks. | As skewed: a fresh claim must be verified before it issues. |
-| Heartbeat | Record the new local expiry (anchored at `t0`); clear any skew poison. | Keep the row (the database renewed it) but record **no** local expiry; poison generation with `PgGenerateError::ClockSkew`; re-check after the 30 s backoff. | Treat like a transient heartbeat error: record no local expiry, leave the skew state as it was, re-check after the 30 s backoff. |
+| Claim in `build()` | After `COMMIT` succeeds, record the local expiry (bootloop self-poison, anchored at the claim's `t0`) and proceed. | Release the row at once — awaited, and the claim's only release, since no lease object exists yet to release it again on `Drop` — writing no floor (§4.4); return `PgLeaseError::ClockSkew`. Failing fast surfaces the fault at deploy time. | Re-sample with a bracketed `SELECT clock_timestamp()`, up to 3 times; if never verified, treat as skewed. A re-sample only verifies the clock: the expiry is still anchored at the *claim's* `t0` and the seed still uses the claim's `db_now_ms`, because invariant 4 measures from the claim's write. |
+| Background re-claim after a lost lease | After `COMMIT` succeeds, record the local expiry (bootloop self-poison, anchored at the claim's `t0`); clear the poison. | Keep the row; poison generation with `PgGenerateError::ClockSkew`; the first heartbeat (20 s) re-checks. | As skewed: a fresh claim must be verified before it issues. |
+| Heartbeat | After `COMMIT` succeeds, record the new local expiry (anchored at `t0`); clear any skew poison. | Keep the row (the database renewed it) but record **no** local expiry; poison generation with `PgGenerateError::ClockSkew`; re-check after the 30 s backoff. | Treat like a transient heartbeat error: record no local expiry, leave the skew state as it was, re-check after the 30 s backoff. |
 
 Never recording an expiry from an unverified sample is what keeps a wrong
 clock out of the deadlines: a clock that jumped a year ahead cannot push the
@@ -765,14 +772,31 @@ claim whose own freshness would pass a second check. So every ID is confirmed
 lease's contract requires (§6.5). Confirmation passes only if:
 
 1. the claim is still the lease's current claim (same claim number);
-2. the lease is not poisoned (lost, or skewed); and
+2. the lease is fresh: not lost, not skew-poisoned, and not aged past its
+   self-poison deadline on either clock (§6.3);
 3. the ID's own timestamp window **ends at or before that claim's wall-clock
    self-poison deadline**, converting the window to Unix milliseconds with the
-   lease's epoch.
+   lease's epoch; and
+4. the ID carries the claim's machine ID, and its window lies **after the
+   claim's seed**.
+
+Condition 4 is cheap insurance for bare leases: every correctly built
+generator passes it, and it rejects a generator built without the seed, or for
+the wrong machine ID, which would otherwise pass 1–3 and repeat a
+predecessor's IDs. (A generator built with a different epoch from the lease's
+fails condition 3 or 4, or at worst overstates the floor, unless the epochs
+differ by only seconds; `LeaseClaim` hands out a built
+generator rather than a builder, so the epoch cannot be changed by accident.)
+Because condition 3 rejects the window *containing* the deadline, generation
+effectively stops up to one window before the deadline; that is fail-closed.
 
 On success it raises the claim's high-water mark to the end of the ID's window
 (the release floor, §6.5); on failure the ID is discarded, and `PgIdGenerator`
-retries once on a new claim if the claim changed. Condition 3 judges the ID by
+retries once on a new claim if the claim changed. If a re-claim lands between
+the checks and the raise, the mark goes onto the superseded claim, which is
+never released; that is safe, because the ID's window still ends by the old
+claim's deadline, which the successor's seed exceeds (invariant 4), so no lock
+is needed. Condition 3 judges the ID by
 its *value*, not by when it was stamped or what the clock says now, so neither
 a pause nor a wall-clock step between stamp and confirmation can let a value
 past the deadline through. Values are what invariants S and H are about, and
@@ -903,13 +927,13 @@ A bare lease, for callers that build their own generator (§6.5):
 
 ```rust
 let lease = PgMachineIdLease::builder(pool).build().await?;
-let mut claim = lease.claim();                       // LeaseClaim: one consistent snapshot
-let mut generator = claim.generator_builder().build(); // machine ID + seed applied
+let mut claim = lease.claim();                       // LeaseClaim: a handle to the current claim
+let mut generator = claim.generator();               // machine ID, epoch and seed applied
 
 // For each ID: rebuild on a new claim, generate, then confirm before use.
 if lease.claim_number() != claim.number() {
     claim = lease.claim();
-    generator = claim.generator_builder().build();
+    generator = claim.generator();
 }
 let id = lease.confirm(&claim, generator.generate()?)?;   // Err: discard and retry
 
@@ -917,13 +941,13 @@ drop(lease);   // releases with the highest confirmed window as the floor
 ```
 
 `PgMachineIdLeaseBuilder::epoch(Epoch)` sets the ID space's epoch (default
-`Epoch::DEFAULT`), which confirmation needs. `LeaseClaim` (a cheap snapshot):
+`Epoch::DEFAULT`), which confirmation needs. `LeaseClaim` (a cheap handle to
+one claim: immutable identity, live deadline and high-water mark):
 `machine_id()`, `number() -> u64` (local claim counter), `issued_through() ->
-Option<u64>` (the seed), `generator_builder() -> IdGeneratorBuilder` (machine
-ID, epoch and seed applied). `PgMachineIdLease::confirm(&LeaseClaim, Id) ->
-Result<Id, PgGenerateError>`: `MachineIdLeaseLost` if the claim is no longer
-current or the ID's window ends after the claim's deadline, `ClockSkew` if
-skew-poisoned.
+Option<u64>` (the seed), `generator() -> IdGenerator` (machine ID, epoch and
+seed applied). `PgMachineIdLease::confirm(&LeaseClaim, Id) -> Result<Id,
+PgGenerateError>`: `ClockSkew` if skew-poisoned, otherwise
+`MachineIdLeaseLost` for any failed condition (§6.6).
 
 `PgLeaseError`: `Database` | `NoMachineIdAvailable` | `TableNotSeeded` |
 `InvalidSchemaName` | `ClockSkew { offset_ms, rtt_ms }` (§6.6).
