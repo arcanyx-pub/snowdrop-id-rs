@@ -253,8 +253,8 @@ fn claim_seed(row_floor: Option<i64>, db_now_ms: i64) -> Option<u64> {
 // --- Claims & lease freshness state. -----------------------------------------
 
 /// One claim of a lease row, published as a unit (docs §6.5): identity is
-/// immutable; the deadlines, which verified heartbeats extend, and the
-/// confirmed high-water mark are atomics.
+/// immutable; the generator, the deadlines, which verified heartbeats extend,
+/// and the confirmed high-water mark are updated atomically in place.
 struct ClaimState {
     /// Local claim counter; changes on every claim, unlike the machine ID or
     /// the fencing token.
@@ -262,8 +262,11 @@ struct ClaimState {
     machine_id: MachineId,
     /// Fencing token for heartbeat/release `WHERE` clauses (docs §5).
     fencing: i64,
-    /// Unix ms the claim's generator is seeded with.
+    /// The claim's seed, in Unix ms: confirmation requires IDs after it, and
+    /// the high-water mark starts there.
     seed_ms: Option<u64>,
+    /// The claim's one generator, shared by every handle to the claim.
+    generator: IdGenerator,
     /// The ID space's epoch, for converting windows to Unix ms.
     epoch: Epoch,
     /// Fixed monotonic reference for `mono_deadline_nanos`.
@@ -282,12 +285,34 @@ struct ClaimState {
 }
 
 impl ClaimState {
-    fn new(number: u64, claimed: &Claimed, epoch: Epoch, base: Instant) -> ClaimState {
+    /// A claim following `previous`, if any. On the same machine ID the
+    /// generator's seed also covers what the previous claim's generator
+    /// stamped, so in-process state stays monotonic even though the stored
+    /// floor would cover it too. Only the generator takes that value: the
+    /// previous generator may have stamped windows that failed confirmation,
+    /// which must not reach the claim's seed or its release floor.
+    fn new(
+        number: u64,
+        claimed: &Claimed,
+        epoch: Epoch,
+        base: Instant,
+        previous: Option<&ClaimState>,
+    ) -> ClaimState {
+        let mut generator_seed = claimed.seed_ms;
+        if let Some(previous) = previous.filter(|p| p.machine_id == claimed.machine_id) {
+            generator_seed = generator_seed.max(previous.generator.issued_through());
+        }
+        let builder = IdGenerator::builder(claimed.machine_id).epoch(epoch);
+        let generator = match generator_seed {
+            Some(ms) => builder.issued_through(ms).build(),
+            None => builder.build(),
+        };
         ClaimState {
             number,
             machine_id: claimed.machine_id,
             fencing: claimed.fencing,
             seed_ms: claimed.seed_ms,
+            generator,
             epoch,
             base,
             lost: AtomicBool::new(false),
@@ -732,7 +757,9 @@ async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared, number:
     loop {
         match claim_once(pool, claim_sql).await {
             Ok(ClaimOutcome::Got(claimed)) => {
-                let claim = ClaimState::new(number, &claimed, shared.epoch, shared.base);
+                let previous = shared.current();
+                let claim =
+                    ClaimState::new(number, &claimed, shared.epoch, shared.base, Some(&previous));
                 match claimed.sample {
                     Sample::Verified => {
                         claim.record_expiry(claimed.t0, BOOTLOOP_SELF_POISON);
@@ -788,32 +815,28 @@ async fn verify_claim_sample(pool: &PgPool, first: Sample) -> Result<(), PgLease
 /// floor.
 ///
 /// After a lost lease the background task may re-acquire a different machine
-/// ID, as a new *claim*. [`PgIdGenerator`] follows claims for you. To build
-/// your own generator, take it from the current [`claim`](Self::claim), rebuild
-/// it whenever [`claim_number`](Self::claim_number) changes, and pass every ID
-/// through [`confirm`](Self::confirm) before using it:
+/// ID, as a new *claim*. [`PgIdGenerator`] follows claims for you. To issue
+/// IDs from a bare lease, issue from the current [`claim`](Self::claim)'s
+/// generator, take the claim again whenever
+/// [`claim_number`](Self::claim_number) changes, and pass every ID through
+/// [`confirm`](Self::confirm) with the claim whose generator stamped it:
 ///
 /// ```no_run
 /// # async fn example(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
 /// use snowdrop_id_postgres::PgMachineIdLease;
 ///
 /// let lease = PgMachineIdLease::builder(pool).build().await?;
-/// let mut claim = lease.claim();
-/// let mut generator = claim.generator(); // machine ID, epoch and seed applied
 ///
-/// // For each ID: rebuild on a new claim, generate, then confirm before use.
-/// if lease.claim_number() != claim.number() {
-///     claim = lease.claim();
-///     generator = claim.generator();
-/// }
-/// let id = lease.confirm(&claim, generator.generate()?)?; // Err: discard and retry
+/// // For each ID: take the current claim, generate from its generator, and
+/// // confirm against that claim before use.
+/// let claim = lease.claim();
+/// let id = lease.confirm(&claim, claim.generator().generate()?)?; // Err: discard and retry
 /// # Ok(())
 /// # }
 /// ```
 ///
-/// Build exactly one generator per claim and share it among everything that
-/// issues under that claim; never call [`LeaseClaim::generator`] per thread or
-/// per request. Two generators from one claim issue identical IDs.
+/// Every handle to a claim shares the claim's one generator, so callers on
+/// any number of threads can take the claim this way.
 pub struct PgMachineIdLease {
     shared: Arc<LeaseShared>,
     pool: PgPool,
@@ -869,12 +892,13 @@ impl PgMachineIdLease {
     /// floor this lease's release hands on. On failure, discard the ID: the
     /// error is [`PgGenerateError::ClockSkew`] while the host clock is out of
     /// tolerance, otherwise [`PgGenerateError::MachineIdLeaseLost`]; if
-    /// [`claim_number`](Self::claim_number) has changed, rebuild the generator
-    /// from the new claim and retry.
+    /// [`claim_number`](Self::claim_number) has changed, take the new claim
+    /// and retry.
     ///
-    /// It does not check which generator stamped the ID: two generators built
-    /// from the same claim issue identical IDs and both pass, so build only
-    /// one per claim.
+    /// It does not check which generator stamped the ID: IDs from a second
+    /// generator built by hand for the claim's machine ID, with its seed, pass
+    /// too and can repeat the claim's own. Issue only from
+    /// [`LeaseClaim::generator`].
     pub fn confirm(&self, claim: &LeaseClaim, id: Id) -> Result<Id, PgGenerateError> {
         self.shared.confirm(&claim.0, id)
     }
@@ -961,8 +985,8 @@ impl fmt::Debug for PgMachineIdLease {
 }
 
 /// A handle to one claim of a [`PgMachineIdLease`]'s row: the machine ID, the
-/// seed a generator must start above, and the lease's epoch, fixed for the
-/// claim's life. Cheap to clone.
+/// seed, and the claim's one generator, fixed for the claim's life. Cheap to
+/// clone; every handle to a claim shares its generator.
 ///
 /// Every ID generated under a claim must pass
 /// [`PgMachineIdLease::confirm`] with that claim before it is used.
@@ -988,26 +1012,14 @@ impl LeaseClaim {
         self.0.seed_ms
     }
 
-    /// A generator for this claim, with its machine ID, the lease's epoch and
-    /// the seed applied.
+    /// The claim's generator, with its machine ID, the lease's epoch and the
+    /// seed applied. Every handle to the claim returns this same generator,
+    /// so it can be shared by everything issuing under the claim.
     ///
     /// Its first ID may wait for the seed's window to pass (normally not at
     /// all, at most about a window after a handoff between agreeing clocks).
-    ///
-    /// Each call builds a new, independent generator. Call it once per claim
-    /// and share the result among everything issuing under the claim: two
-    /// generators from one claim issue identical IDs, which
-    /// [`confirm`](PgMachineIdLease::confirm) cannot tell apart.
-    pub fn generator(&self) -> IdGenerator {
-        self.generator_through(self.0.seed_ms)
-    }
-
-    fn generator_through(&self, seed_ms: Option<u64>) -> IdGenerator {
-        let builder = IdGenerator::builder(self.0.machine_id).epoch(self.0.epoch);
-        match seed_ms {
-            Some(ms) => builder.issued_through(ms).build(),
-            None => builder.build(),
-        }
+    pub fn generator(&self) -> &IdGenerator {
+        &self.0.generator
     }
 }
 
@@ -1106,7 +1118,7 @@ impl PgMachineIdLeaseBuilder {
 
         // `claim_once` returned after COMMIT, so the deadline is recorded for a
         // durable claim, anchored at the claim's own `t0`.
-        let claim = ClaimState::new(1, &claimed, self.epoch, base);
+        let claim = ClaimState::new(1, &claimed, self.epoch, base, None);
         claim.record_expiry(claimed.t0, BOOTLOOP_SELF_POISON);
         let shared = Arc::new(LeaseShared {
             claim_number: AtomicU64::new(claim.number),
@@ -1139,39 +1151,16 @@ impl PgMachineIdLeaseBuilder {
 /// with no static machine-ID assignment.
 ///
 /// Owns a [`PgMachineIdLease`] and follows its claims: if the lease re-acquires
-/// a machine ID after a lost lease, the generator rebuilds itself from the new
-/// claim transparently. Every ID is confirmed against the lease before it is
+/// a machine ID after a lost lease, the generator moves to the new claim's
+/// generator transparently. Every ID is confirmed against the lease before it is
 /// returned, so the generator refuses to issue
 /// ([`PgGenerateError::MachineIdLeaseLost`] or [`PgGenerateError::ClockSkew`])
 /// whenever the lease is not provably held.
 pub struct PgIdGenerator {
     lease: PgMachineIdLease,
-    inner: RwLock<Paired>,
-}
-
-/// The inner generator and the claim it was built from (docs §6.5).
-struct Paired {
-    claim: LeaseClaim,
-    generator: IdGenerator,
-}
-
-impl Paired {
-    fn new(claim: LeaseClaim) -> Paired {
-        let generator = claim.generator();
-        Paired { claim, generator }
-    }
-
-    /// The pairing for `claim`, which follows this one. On the same machine ID
-    /// the seed also covers what this generator issued, so in-process state
-    /// stays monotonic even though the stored floor would cover it too.
-    fn follow(&self, claim: LeaseClaim) -> Paired {
-        let mut seed = claim.issued_through();
-        if claim.machine_id() == self.claim.machine_id() {
-            seed = seed.max(self.generator.issued_through());
-        }
-        let generator = claim.generator_through(seed);
-        Paired { claim, generator }
-    }
+    /// The claim IDs are issued under, cached so the hot path takes only a
+    /// read lock (docs §6.5).
+    claim: RwLock<LeaseClaim>,
 }
 
 /// One step of generation: an ID, or a wait before the next step.
@@ -1257,18 +1246,18 @@ impl PgIdGenerator {
         }
     }
 
-    /// Generates and confirms one ID under the paired claim. A wait is capped
+    /// Generates and confirms one ID under the cached claim. A wait is capped
     /// at one window, so the caller re-checks freshness at least that often
     /// (a clock stepped back cannot park it in one long sleep). Errors carry
     /// the number of the claim they were judged against.
     fn attempt(&self) -> Result<Step, (u64, PgGenerateError)> {
-        self.with_inner(|paired| {
-            let claim = &paired.claim.0;
+        self.with_claim(|claim| {
+            let claim = &claim.0;
             let fail = |e| (claim.number, e);
             // Refuse up front so a poisoned lease fails fast and consumes no
             // sequence values; confirmation is what makes an ID safe.
             self.lease.shared.check_fresh(claim).map_err(fail)?;
-            match paired.generator.try_generate() {
+            match claim.generator.try_generate() {
                 Ok(id) => self
                     .lease
                     .shared
@@ -1285,22 +1274,23 @@ impl PgIdGenerator {
         })
     }
 
-    /// Runs `f` on the paired generator, rebuilding it first if the lease's
-    /// claim has changed. Never holds the lock across an await point.
-    fn with_inner<R>(&self, f: impl FnOnce(&Paired) -> R) -> R {
+    /// Runs `f` on the cached claim, taking the lease's current claim first if
+    /// the claim number has changed. Never holds the lock across an await
+    /// point.
+    fn with_claim<R>(&self, f: impl FnOnce(&LeaseClaim) -> R) -> R {
         let number = self.lease.claim_number();
         {
-            let paired = self.inner.read().expect("generator lock poisoned");
-            if paired.claim.number() == number {
-                return f(&paired);
+            let claim = self.claim.read().expect("claim lock poisoned");
+            if claim.number() == number {
+                return f(&claim);
             }
         }
-        let mut paired = self.inner.write().expect("generator lock poisoned");
-        let claim = self.lease.claim();
-        if paired.claim.number() != claim.number() {
-            *paired = paired.follow(claim);
+        let mut claim = self.claim.write().expect("claim lock poisoned");
+        let current = self.lease.claim();
+        if claim.number() != current.number() {
+            *claim = current;
         }
-        f(&paired)
+        f(&claim)
     }
 }
 
@@ -1344,8 +1334,8 @@ impl PgIdGeneratorBuilder {
     /// [`PgMachineIdLeaseBuilder::build`].
     pub async fn build(self) -> Result<PgIdGenerator, PgLeaseError> {
         let lease = self.lease.build().await?;
-        let inner = RwLock::new(Paired::new(lease.claim()));
-        Ok(PgIdGenerator { lease, inner })
+        let claim = RwLock::new(lease.claim());
+        Ok(PgIdGenerator { lease, claim })
     }
 }
 
@@ -1701,7 +1691,7 @@ mod tests {
             t0: Anchor::now(),
             sample: Sample::Verified,
         };
-        let claim = ClaimState::new(1, &claimed, Epoch::DEFAULT, base);
+        let claim = ClaimState::new(1, &claimed, Epoch::DEFAULT, base, None);
         claim.record_expiry(claimed.t0, valid_for);
         LeaseShared {
             claim_number: AtomicU64::new(1),
@@ -1836,9 +1826,33 @@ mod tests {
         assert_eq!(shared.confirm(&claim, next), Ok(next));
     }
 
-    // --- PgIdGenerator claim following ------------------------------------------
+    // --- The claim's generator ---------------------------------------------------
 
-    fn claim_of(number: u64, machine: u16, seed_ms: Option<u64>) -> LeaseClaim {
+    #[test]
+    fn handles_to_one_claim_share_its_generator() {
+        let shared = shared_with_claim(Some(unix_millis() - 10_000), Duration::from_secs(45));
+        let a = LeaseClaim(shared.current());
+        let b = LeaseClaim(shared.current());
+        let c = a.clone();
+        assert!(std::ptr::eq(a.generator(), b.generator()));
+        assert!(std::ptr::eq(a.generator(), c.generator()));
+
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            for handle in [&a, &b, &c] {
+                let id = handle.generator().generate().unwrap();
+                assert!(ids.insert(id), "two handles issued the same ID");
+                assert_eq!(shared.confirm(&handle.0, id), Ok(id));
+            }
+        }
+    }
+
+    fn claim_of(
+        number: u64,
+        machine: u16,
+        seed_ms: Option<u64>,
+        previous: Option<&ClaimState>,
+    ) -> ClaimState {
         let claimed = Claimed {
             machine_id: MachineId::new(machine).unwrap(),
             fencing: 1,
@@ -1846,44 +1860,46 @@ mod tests {
             t0: Anchor::now(),
             sample: Sample::Verified,
         };
-        LeaseClaim(Arc::new(ClaimState::new(
-            number,
-            &claimed,
-            Epoch::DEFAULT,
-            Instant::now(),
-        )))
+        ClaimState::new(number, &claimed, Epoch::DEFAULT, Instant::now(), previous)
     }
 
     #[test]
-    fn following_the_same_machine_id_keeps_the_issued_windows() {
-        let old_seed = unix_millis() - 60_000;
-        let paired = Paired::new(claim_of(1, 3, Some(old_seed)));
-        let issued = paired.generator.generate().unwrap();
-        let issued_through = paired.generator.issued_through().unwrap();
+    fn a_same_machine_id_reclaim_seeds_only_its_generator_above_the_predecessor() {
+        let seed = unix_millis() - 60_000;
+        let first = claim_of(1, 3, Some(seed), None);
+        first.generator.generate().unwrap();
+        let issued_through = first.generator.issued_through().unwrap();
+        assert!(issued_through > seed);
 
-        // A re-claim of the same machine ID with a lower seed keeps the
-        // generator's own high-water mark.
-        let next = paired.follow(claim_of(2, 3, Some(old_seed)));
-        assert_eq!(next.claim.number(), 2);
+        // The new claim's generator starts above what the predecessor's
+        // generator stamped…
+        let next = claim_of(2, 3, Some(seed), Some(&first));
         assert_eq!(next.generator.issued_through(), Some(issued_through));
-        assert!(next.generator.generate().unwrap() > issued);
+        let id = next.generator.generate().unwrap();
+        assert!(id.window_start_ms(Epoch::DEFAULT) > issued_through);
 
-        // A higher seed wins.
+        // …but the claim keeps its database-derived seed, which confirmation
+        // and the release floor use (nothing has been confirmed).
+        assert_eq!(next.seed_ms, Some(seed));
+        assert_eq!(next.floor(), seed as i64);
+        assert_eq!(LeaseClaim(Arc::new(next)).issued_through(), Some(seed));
+
+        // A higher seed of the claim's own wins.
         let higher = issued_through + 5 * 1024;
-        let next = paired.follow(claim_of(3, 3, Some(higher)));
+        let next = claim_of(3, 3, Some(higher), Some(&first));
         assert_eq!(
             next.generator.issued_through(),
-            Paired::new(claim_of(3, 3, Some(higher)))
+            claim_of(3, 3, Some(higher), None)
                 .generator
                 .issued_through()
         );
     }
 
     #[test]
-    fn following_another_machine_id_uses_only_its_seed() {
-        let paired = Paired::new(claim_of(1, 3, None));
-        paired.generator.generate().unwrap();
-        let next = paired.follow(claim_of(2, 4, None));
+    fn a_reclaim_of_another_machine_id_uses_only_its_seed() {
+        let first = claim_of(1, 3, None, None);
+        first.generator.generate().unwrap();
+        let next = claim_of(2, 4, None, Some(&first));
         assert_eq!(next.generator.machine_id(), MachineId::new(4).unwrap());
         assert_eq!(next.generator.issued_through(), None);
     }
