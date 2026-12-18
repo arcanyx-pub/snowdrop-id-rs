@@ -46,8 +46,11 @@ any two holders ever being live at once. The second property:
 
 S is about concurrent holders and is preserved by deadlines and self-poison
 (§6.1). H is about successive holders and is preserved two ways: a holder that
-dies is separated from its successor by the deadline gap (§6.3), and a holder
-that releases gracefully hands its successor an explicit floor (§6.5).
+dies is separated from its successor by the deadline gap and a floor taken from
+the database clock at the claim (§6.3, §6.5), and a holder that releases
+gracefully hands its successor an explicit floor (§6.5). Both rely on every
+holder's clock agreeing with the database's, which the skew guard enforces
+(§6.6).
 
 ---
 
@@ -166,7 +169,7 @@ problem.
 
 ## 4. Operations
 
-Durations are bound as **integer seconds** (`NOW() + $n * INTERVAL '1
+Durations are bound as **integer seconds** (`clock_timestamp() + $n * INTERVAL '1
 second'`) and instants as **integer Unix milliseconds** (the handoff floor, and
 the database clock samples of §6.6), so the only values crossing the Rust
 boundary are `i16` (machine_id) and `i64` (fencing token, seconds counts, Unix
@@ -196,7 +199,10 @@ separately:
   (`duplicate_schema` / `duplicate_table`) and the `unique_violation` a
   simultaneous creator hits on the `pg_namespace` / `pg_class` unique index, so a
   first-boot fan-out of N instances all succeed. It also adds any column a
-  pre-v0.4.0 table lacks, so an upgraded fleet needs no manual migration.
+  pre-v0.4.0 table lacks (which, like any `ALTER TABLE`, needs the role to own
+  the table). Upgrading the table does not make a mixed fleet safe: a v0.3
+  holder neither writes nor honors the floor, so v0.3 and v0.4 holders must
+  not share a lease table.
 - **`schema_sql()`** — idempotent DDL (`CREATE SCHEMA IF NOT EXISTS` when
   non-`public`, `CREATE TABLE IF NOT EXISTS`) for a *one-time* migration. Not
   race-safe — it is meant to run once, which keeps it simple. Additive column
@@ -277,8 +283,8 @@ WITH candidate AS (
 ),
 claimed AS (
     UPDATE "public"."snowdrop_machine_id_leases"
-    SET claimed_at        = NOW(),
-        reclaimable_after = NOW() + $1 * INTERVAL '1 second'   -- $1 = bootloop grace (~60s)
+    SET claimed_at        = clock_timestamp(),
+        reclaimable_after = clock_timestamp() + $1 * INTERVAL '1 second'   -- $1 = bootloop grace (~60s)
     WHERE machine_id = (SELECT machine_id FROM candidate)
     RETURNING machine_id,
               to_char(claimed_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSMS')::bigint AS fencing_token,
@@ -307,17 +313,21 @@ COMMIT;
   else `seeded = false` → `PgLeaseError::TableNotSeeded`; else → every machine ID held →
   `PgLeaseError::NoMachineIdAvailable`. (A missing table is a separate
   relation-does-not-exist database error.)
-- **`issued_through_ms`** is the row's handoff floor; the new holder's
-  generator starts above it (§6.5).
-- **`db_now_ms`** samples the database clock for the skew guard (§6.6). It uses
-  `clock_timestamp()`, the time the statement actually runs, rather than
-  `NOW()`, the transaction's start time, so the sample sits inside the round
-  trip the worker brackets with its own clock.
-- **A claim that fails the skew check** (§6.6) is not kept. When `build()` is
-  claiming, it releases the row at once (§4.4, carrying no floor of its own)
-  and returns `PgLeaseError::ClockSkew`. A background re-claim after a lost
-  lease keeps the row but poisons generation, exactly like a heartbeat that
-  fails the check (§4.3).
+- **`clock_timestamp()`, not `NOW()`,** for everything the claim writes and
+  samples. `NOW()` is the transaction's start time, which precedes the
+  statement by at least one round trip; `clock_timestamp()` is when the
+  statement actually runs, after the worker's `t0` (§6.6). That ordering is
+  what lets the worker anchor its own deadlines at `t0` and still poison
+  before the database deadline (§6.4, invariant 4), and it keeps the clock
+  sample inside the round trip the worker brackets. The candidate predicate
+  keeps `NOW()`: an earlier "now" can only make a row look claimable later.
+- **`issued_through_ms`** is the row's handoff floor; the new holder seeds its
+  generator from it and from `db_now_ms` (§6.5).
+- **`db_now_ms`** is the database clock sample for the skew guard (§6.6). What
+  a skewed or inconclusive sample does to the claim is in §6.6's table: in
+  `build()` a skewed claim is released at once (no floor of its own) and
+  `PgLeaseError::ClockSkew` returned; a background re-claim keeps the row but
+  does not issue until a sample is verified.
 
 ### 4.3 Heartbeat
 
@@ -326,7 +336,7 @@ whose lease was already stolen cannot resurrect it.
 
 ```sql
 UPDATE "public"."snowdrop_machine_id_leases"
-SET reclaimable_after = NOW() + $1 * INTERVAL '1 second'   -- $1 = reclaim TTL (~1800s)
+SET reclaimable_after = clock_timestamp() + $1 * INTERVAL '1 second'   -- $1 = reclaim TTL (~1800s)
 WHERE machine_id = $2
   AND to_char(claimed_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSMS')::bigint = $3
 RETURNING (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS db_now_ms;  -- skew sample (§6.6)
@@ -334,16 +344,19 @@ RETURNING (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS db_now_ms;  
 
 **No row returned ⇒ the lease was stolen** (someone re-claimed the row, so
 `claimed_at` and thus the fencing token changed). The worker poisons and
-re-claims a fresh machine ID. A row returned ⇒ lease renewed; record a new local
-expiry (§6), then run the skew check (§6.6) on `db_now_ms`:
+re-claims a fresh machine ID. A row returned ⇒ the row is renewed, and the skew
+check (§6.6) on `db_now_ms` decides what the worker records:
 
-- **Within tolerance:** clear any skew poison; next heartbeat after the full
-  interval.
-- **Out of tolerance:** the lease is still held (the row was renewed, and the
-  local expiry is still recorded), but generation is poisoned with
-  `PgGenerateError::ClockSkew` until a later heartbeat passes the check. The
-  next heartbeat comes after the transient-error backoff (30 s) rather than the
+- **Verified:** record a new local expiry, anchored at the worker's `t0` (§6);
+  clear any skew poison; next heartbeat after the full interval.
+- **Skewed:** the lease is still held (the database renewed it), but the worker
+  records **no** local expiry and poisons generation with
+  `PgGenerateError::ClockSkew` until a later sample is verified. The next
+  heartbeat comes after the transient-error backoff (30 s) rather than the
   full interval, so generation resumes soon after the clock is corrected.
+- **Inconclusive** (the round trip was too slow to judge): treated like a
+  transient error — no local expiry recorded, skew state unchanged, retry
+  after the 30 s backoff.
 
 ### 4.4 Release (best-effort, on drop)
 
@@ -373,18 +386,24 @@ WHERE machine_id = $1
 ```
 
 - **`GREATEST` keeps the floor monotonic.** Postgres's `GREATEST` ignores
-  `NULL`s, so a holder that issued nothing — including a `build()` that failed
-  the skew check — passes `NULL` and leaves its predecessor's floor intact.
-  Overwriting instead would let a quick claim-and-release erase the floor and
-  reopen the duplicate. Every `SET` expression reads the row's *old* values, so
-  both `GREATEST`s see the same pre-update floor.
+  `NULL`s, so a release that carries no floor (in practice only a `build()`
+  that failed the skew check, §6.5) leaves its predecessor's floor intact, and
+  a release carrying a lower floor (say, from a holder that issued nothing
+  beyond its seed's window) cannot lower it. Overwriting instead would let a
+  quick claim-and-release erase the floor and reopen the duplicate. Every `SET`
+  expression reads the row's *old* values, so both `GREATEST`s see the same
+  pre-update floor. `$3` and `$4` are bound as `Option<i64>` and `i64`, so
+  their types are explicit to Postgres even when `$3` is `NULL`.
 - **Normally the row is claimable at once**, with the floor riding along. Only
   a floor more than the skew tolerance ahead of the database clock — evidence
   that this holder's clock ran fast (§6.6) — parks the row until the database
   clock reaches the floor, so no successor inherits a long wait.
 
 Fencing matters here too: a zombie must not release a row another worker now
-holds.
+holds. And **each claim is released at most once**: by the lease's `Drop`, or,
+for a claim `build()` rejects on skew, by `build()` itself before any lease
+exists. A second release of the same claim could land after a fresh re-claim
+that happened to get the same token (§5) and free a live holder's row.
 
 ---
 
@@ -410,11 +429,14 @@ to_char(claimed_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSMS')::bigint
 - Millisecond resolution is ample. A *steal* follows the previous claim by at
   least the bootloop grace (~60 s), and concurrent claimers get different rows
   via `SKIP LOCKED`. After a graceful release the next claim can follow within
-  milliseconds, and in principle two claims could share a token. That is
-  harmless: the releaser aborted its heartbeat task before releasing, so no
-  worker is left holding the old token to confuse with the new one. A worker's
-  own heartbeats never touch `claimed_at`, so its token is stable for the
-  lease's life.
+  milliseconds; `claimed_at` comes from `clock_timestamp()` (§4.2), so it
+  follows the release on the database clock, but two claims could in principle
+  still share a millisecond and so a token. That is harmless because the
+  releaser is finished with its token: it aborted its heartbeat task before
+  releasing, and each claim is released at most once (§4.4). Nothing therefore
+  keys on the token *locally* — claim changes are tracked by a local claim
+  number (§6.5). A worker's own heartbeats never touch `claimed_at`, so its
+  token is stable for the lease's life.
 - Fencing tokens are **never compared across workers** — a worker only ever
   checks its own token against its own row — so even a future change to this
   format cannot break a mixed-version fleet.
@@ -479,6 +501,7 @@ than exposing it: `self_poison_after = reclaim_ttl − poison_margin`.
 | first-heartbeat delay   | 20 s    | worker-local (timer)             |
 | bootloop grace          | 60 s    | written at claim                 |
 | bootloop self-poison    | 45 s    | worker-local (fresh claim)       |
+| heartbeat retry backoff | 30 s    | worker-local (timer)             |
 | `max_clock_skew`        | 5 s     | worker-local check; bound into release (§6.6) |
 
 **All of these are fixed constants** — no timing knobs are exposed. The
@@ -507,13 +530,15 @@ needs ordinary NTP discipline. This is the same class of assumption as the
 SPEC §5.3 restart hazard.
 
 **The deadline gap preserves invariant H when a holder dies.** A holder stops
-issuing when it self-poisons, and its row becomes claimable only at the
-deadline, `poison_margin` later (5 min; 15 s for a fresh claim that never
-heartbeated). A successor therefore issues at least that long after the dead
-holder's last ID, so its timestamp windows are strictly later — provided the
-two hosts' clocks disagree by less than the gap minus one window. The skew
-guard (§6.6) enforces that bound, and §6.4 checks it against the thinnest gap.
-A holder that releases gracefully opens no such gap, which is what §6.5 is for.
+issuing at its self-poison deadline, and its row becomes claimable only at the
+database deadline, `poison_margin` later (5 min; 15 s for a fresh claim that
+never heartbeated). A successor therefore claims at least that long after the
+dead holder's last ID, and the database-derived part of its seed (§6.5) keeps
+its timestamp windows strictly later than the dead holder's — provided the dead
+holder's clock was within `max_clock_skew` of the database when its deadline
+was set, which the skew guard (§6.6) ensures. §6.4 (invariant 4) checks the
+arithmetic against the thinnest gap. A holder that releases gracefully opens no
+such gap, which is what the release floor (§6.5) is for.
 
 ### 6.4 Invariants among the fixed timings
 
@@ -527,11 +552,25 @@ verify once with `const` assertions at compile time, not runtime validation:
 3. `self_poison_after (25 min) < reclaim_ttl (30 min)` by `poison_margin`
    (5 min, comfortably above the ~60 s needed to cover skew + in-flight
    generation) — the core inequality of §6.1.
-4. `2 × max_clock_skew (10 s) + one window (1.024 s) < bootloop_grace −
+4. `2 × max_clock_skew (10 s) + one window (1.024 s) ≤ bootloop_grace −
    bootloop_self_poison (15 s)` — even the thinnest deadline gap separates a
-   dead holder's windows from its successor's, when both hosts pass the skew
-   guard (§6.3, §6.6). Each host may be up to `max_clock_skew` from the
-   database in opposite directions, hence the factor of two.
+   dead holder's windows from its successor's (§6.3). Let `b` be the database
+   time at which the dead holder's claim wrote its deadline (via
+   `clock_timestamp()`, after the worker's `t0`). The holder stamps nothing past
+   its wall deadline, `t0` + 45 s on a clock at most T ahead of the database
+   (check-after, anchoring at `t0`, and the verified sample, §6.6): every stamp
+   is at most `b + T + 45 s`. The successor claims at database time
+   `d ≥ b + 60 s` and is seeded at `d − T − 1024 ms`; it issues only in windows
+   after the seed's, which start later than `d − T − 1024 ms ≥ b + 60 s − T −
+   1.024 s`. That is no earlier than the dead holder's last stamp when
+   `60 − T − 1.024 ≥ 45 + T`, which is this inequality. The successor's own
+   clock does not appear: the seed bounds it. No latency or in-flight term
+   appears either, because deadlines are anchored before the statement and IDs
+   are confirmed after the stamp (§6.6).
+
+The const assertions in the code also cover the orderings
+`first_heartbeat_delay (20 s) < bootloop_self_poison (45 s) < bootloop_grace
+(60 s)`, which invariant 1 and the §6.2 table imply.
 
 When timing becomes configurable (§10) these graduate into builder-time
 validation, plus a `max_ttl` cap to bound how long a dead worker can squat a
@@ -554,66 +593,108 @@ starts above that:
 
 1. **Release writes a floor** into `issued_through_ms` (§4.4): an instant in or
    after the last window the releaser issued in, raised monotonically with
-   `GREATEST`.
-   - **`PgIdGenerator`** knows exactly. Its `Drop` hands the lease the inner
-     generator's `issued_through()` (below) before the lease's own `Drop` runs
-     the release. That value already reflects the hold rule, so a window held
-     ahead of the wall clock (SPEC §5.3) is covered.
-   - **A bare `PgMachineIdLease`** cannot see the caller's generator, so it
-     writes the latest wall-clock reading its `is_poisoned()` checks observed
-     (including one taken at release), capped at its wall-clock self-poison
-     deadline. A caller that follows the lease's contract — check
-     `is_poisoned()`, then generate — issues every ID at or before such a
-     reading, and none after the deadline. This is an estimate, tight under that
-     contract; `PgIdGenerator` is exact. Only `is_poisoned()` records readings —
-     `PgIdGenerator`'s per-ID freshness check does not — so the exact path pays
-     nothing on the hot path.
-2. **Claim returns the floor** (§4.2), and the new holder's generator is built
-   with `issued_through(floor)`: it treats every window up to and including the
-   one containing the floor as fully issued.
-3. **The generator waits out the floor** using the existing sequence-exhaustion
-   rule (SPEC §5.4): with the floor's window marked exhausted, the first ID
+   `GREATEST`. Where the floor comes from:
+   - **Recorded (exact).** The lease's holder hands it over with
+     `PgMachineIdLease::record_issued_through(unix_ms)`, typically its
+     generator's `issued_through()` (below). `PgIdGenerator` does this in its
+     `Drop`, which runs before the lease (one of its fields) is dropped and
+     releases. The generator's value already reflects the hold rule, so a
+     window held ahead of the wall clock (SPEC §5.3) is covered. A recorded
+     value *replaces* the estimate below; the two are never combined.
+   - **Estimated (bare lease, nothing recorded).** The lease cannot see the
+     caller's generator, so it uses the latest wall-clock reading taken by an
+     `is_poisoned()` call that returned `false`, plus one window (1024 ms). A
+     reading is kept only when the lease is fresh and not skew-poisoned, so a
+     clock that has jumped (and therefore poisoned the lease) contributes
+     nothing, and every kept reading precedes the self-poison deadline. The
+     bare-lease contract is *generate, then confirm `!is_poisoned()` before
+     using the ID* (§6.6, check-after), so every ID is stamped from a clock
+     reading taken just before a kept reading. The maximum covers every such
+     stamp, including windows the caller's generator held after a backward
+     step (they came from earlier, kept readings). The extra window absorbs a
+     stamp and its confirming reading straddling a window boundary while the
+     clock steps backward. This is an estimate; recording is exact. Only
+     `is_poisoned()` keeps readings — `PgIdGenerator`'s internal freshness
+     checks do not — so the exact path pays nothing on the hot path.
+   - **Nothing.** A holder with neither — in practice only a `build()` that
+     fails the skew check (§6.6) — passes `NULL`, and `GREATEST` keeps the
+     predecessor's floor.
+2. **Claim returns the floor** (§4.2), and the new holder seeds its generator
+   with `issued_through(seed)`, where `seed = max(row floor, db_now_ms − T −
+   1024)`: the row's floor, raised to a floor derived from the database clock
+   at the claim (`T` is `max_clock_skew`, §6.6). The database-derived part
+   protects the *crash* path: it bounds the new holder's stamps from below by
+   the shared clock, whatever its own clock does after the claim (§6.4,
+   invariant 4). It sits one window below the earliest reading a verified
+   holder's clock can show, so a holder within tolerance never waits for it.
+3. **The generator waits out the seed** using the existing sequence-exhaustion
+   rule (SPEC §5.4): with the seed's window marked exhausted, the first ID
    waits until the wall clock enters the next window. `generate()` sleeps,
    `generate_async()` awaits, and `try_generate()` returns
    `SequenceExhausted { retry_after }`. No new generator rule is involved, and
-   the floor never makes the successor stamp an ID ahead of its own clock.
+   the seed never makes the successor stamp an ID ahead of its own clock.
+   `PgIdGenerator` sleeps at most one window per step and re-checks freshness
+   between steps, so a clock stepped back after the claim cannot park a thread
+   in one long sleep. Its blocking `generate()` can now block for up to the
+   bound below on the first ID after a handoff, not only on sequence
+   exhaustion; async callers should use `generate_async()`.
 
-**Re-seed per claim, not per machine ID.** `PgIdGenerator` rebuilds its inner
-generator, seeded with the new claim's floor, whenever the lease's claim
-changes — not only when the machine ID changes. Otherwise a holder whose lease
-was stolen, and which re-claims the *same* machine ID after the thief released
-it gracefully, would keep its stale generator and never see the thief's floor.
+**Claims are published as a unit.** A claim is the tuple (machine ID, fencing
+token, seed, claim number), where the claim number is a local counter that
+increments on every claim. It cannot be keyed on the fencing token, which two
+claims can in principle share (§5), nor on the machine ID, which a re-claim
+can repeat. The lease publishes the tuple as one snapshot, so no reader can
+pair a new machine ID with an old seed. Readers check only the claim number
+on the hot path:
+
+- **`PgIdGenerator`** rebuilds its inner generator whenever the claim number
+  changes. Without this, a holder whose lease was stolen, and which re-claims
+  the *same* machine ID after the thief released it gracefully, would keep its
+  stale generator and never see the thief's floor. When the new claim has the
+  same machine ID, the seed also takes the old inner generator's
+  `issued_through()` into account; `GREATEST` would cover it anyway, but this
+  keeps the in-process state monotonic too.
+- **A bare lease** exposes the snapshot as `claim() -> LeaseClaim`, and its
+  contract becomes: build your generator from the current `LeaseClaim` (which
+  can produce a seeded `IdGeneratorBuilder`), and rebuild it whenever the claim
+  number changes.
 
 **How long the successor waits.** Usually not at all. With agreeing clocks it
 waits at most the rest of one window, and only when it claims straight after a
-release. With both hosts within
-`max_clock_skew` (T) of the database (§6.6), the worst case is 2T (10 s): an
-unparked floor is at most T ahead of the database clock at release, and the
-successor's clock is at most T behind it. A parked floor (§6.6) costs at most T,
-because the row stays unclaimable until the database clock reaches it.
+release. In the worst case, with both hosts within `max_clock_skew` (T) of the
+database (§6.6), an unparked floor is at most T ahead of the database clock at
+release and the successor's clock at most T behind it: about 2T plus one window
+(≈ 11 s). A parked floor (§6.6) keeps the row unclaimable until the database
+clock reaches it, so it costs at most about T plus one window (≈ 6 s). Network
+latency between the release and the claim only shortens these.
 
-**Scope.** The floor covers only graceful releases; a holder that dies writes
-none, and the deadline gap protects its successor instead (§6.3). Writing a
-floor at every heartbeat would not replace the gap: the holder keeps issuing
-after each heartbeat, so such a floor always understates what it issued.
+**Scope.** The release floor covers only graceful releases; a holder that dies
+writes none, and the deadline gap plus the database-derived seed protect its
+successor instead (§6.3, §6.4). Writing a floor at every heartbeat would not
+replace them: the holder keeps issuing after each heartbeat, so such a floor
+always understates what it issued.
 
 **Core API (`snowdrop-id`).** Two small additions, both in Unix milliseconds so
 the value is independent of the generator's epoch:
 
 - `IdGeneratorBuilder::issued_through(unix_ms: u64)` — IDs may already exist in
   every window up to and including the one containing `unix_ms`; the generator
-  issues only in later windows. An instant before the epoch has no effect; one
-  past the last representable window clamps to it.
+  issues only in later windows. An instant before the epoch marks window 0 as
+  used (matching how `try_generate` clamps a pre-epoch clock to window 0); one
+  past the last representable window clamps to it, so the generator reports
+  `EpochExhausted` once the clock gets there. The lease maps a negative column
+  value to "no floor".
 - `IdGenerator::issued_through(&self) -> Option<u64>` — the last millisecond of
   the latest window this generator has issued in or was seeded with; `None` if
   neither.
 
-Both are expressions of SPEC §5.3, which already permits a deployment to
-"persist `last_ts` across restarts and apply the hold rule to the persisted
-value". Seeding the persisted window as *exhausted* is the conservative reading:
-it never reuses a sequence value and never stamps ahead of the clock. No SPEC
-change is needed. A static-machine-ID deployment can use the same pair to
-persist its own high-water mark across restarts.
+Seeding stores the state `(window, 2²² − 1)`, which the SPEC §5.2 algorithm
+can reach by itself, so this needs no new state and no SPEC change: SPEC §5.3
+already permits a deployment to "persist `last_ts` across restarts and apply
+the hold rule to the persisted value", and treating the persisted window as
+*exhausted* is the conservative reading — it never reuses a sequence value and
+never stamps ahead of the clock. A static-machine-ID deployment can use the
+same pair to persist its own high-water mark across restarts.
 
 ### 6.6 The clock-skew guard
 
@@ -633,35 +714,75 @@ SPEC §5.3 already says deployments SHOULD wait for clock synchronization before
 serving. The guard enforces that against the one clock every holder shares:
 the database's.
 
-**The check.** The worker reads its wall clock just before (`t0`) and just
+**The sample.** The worker reads its wall clock just before (`t0`) and just
 after (`t1`) running a claim or heartbeat statement, which returns the database
-clock `d` (via `clock_timestamp()`, §4.2). The offset is `t0 − d` if
-`d < t0` (host ahead), `d − t1` if `d > t1` (host behind), and zero otherwise.
-The check fails when the offset exceeds **`max_clock_skew` = 5 s**. Network
-and queueing delay only widen the bracket, which errs toward passing, so latency
-alone can never trip the guard. The bracket is taken around the statement
-itself, after the connection is acquired, so a slow pool does not loosen it.
+clock `d` (via `clock_timestamp()`, §4.2). The bracket is taken around the
+statement itself, after the connection is acquired and the transaction begun,
+so a slow pool does not widen it. The host's true reading at the instant `d`
+was taken lies somewhere in `[t0, t1]`, so the sample has three outcomes, with
+`T` = **`max_clock_skew` = 5 s**:
 
-**Where it runs, and what failing does:**
+- **Verified** — `t1 − T ≤ d ≤ t0 + T`: every possible host reading is within T
+  of `d`, so the offset is *proven* to be at most T. Latency can only make this
+  harder to reach, never easier.
+- **Skewed** — `d < t0 − T` or `d > t1 + T`: the offset exceeds T whatever the
+  latency was.
+- **Inconclusive** — anything else: the round trip was too slow to decide
+  (only possible when `t1 − t0` is large).
 
-| Check | On failure |
-|---|---|
-| Claim in `build()` | Release the row at once, writing no floor of its own (§4.4), and return `PgLeaseError::ClockSkew`. Nothing has been handed to the caller, so failing fast is safe, and it surfaces the fault at deploy time. |
-| Background re-claim after a lost lease | Keep the row and poison generation with `PgGenerateError::ClockSkew`; the next heartbeat re-checks. |
-| Every heartbeat | Keep the row (it was renewed) and poison generation with `PgGenerateError::ClockSkew`; re-check after 30 s rather than the full interval. |
-
-`is_poisoned()` reports `true` while skew-poisoned. `ClockSkew` is a distinct
-error, not `MachineIdLeaseLost`, because the lease is still held and the remedy
-is different: fix the clock, not wait for a re-claim. Both errors report the
-measured offset, signed as host minus database. The guard cannot tell *which*
+Errors report the midpoint estimate `(t0 + t1) / 2 − d`, signed as host minus
+database (positive: host ahead), along with the round-trip time `t1 − t0`, so a
+latency-driven failure is recognizable as such. The guard cannot tell *which*
 clock is wrong, only that they disagree.
+
+**Deadlines are anchored at `t0`.** On a verified claim or heartbeat, the local
+self-poison deadlines (monotonic and wall) count from `t0`, not from when the
+statement returns, and the database writes `reclaimable_after` from
+`clock_timestamp()`, which is later than `t0` on the shared timeline. So the
+time between the database writing a deadline and the worker recording its own
+(the commit round trip, or a pause before it) only makes the worker poison
+earlier, never later.
+
+**Where it runs, and what each outcome does:**
+
+| Sample | Verified | Skewed | Inconclusive |
+|---|---|---|---|
+| Claim in `build()` | Proceed. | Release the row at once — awaited, and the claim's only release, since no lease object exists yet to release it again on `Drop` — writing no floor (§4.4); return `PgLeaseError::ClockSkew`. Failing fast surfaces the fault at deploy time. | Re-sample with a bracketed `SELECT clock_timestamp()`, up to 3 times; if never verified, treat as skewed. |
+| Background re-claim after a lost lease | Clear the poison. | Keep the row; poison generation with `PgGenerateError::ClockSkew`; the first heartbeat (20 s) re-checks. | As skewed: a fresh claim must be verified before it issues. |
+| Heartbeat | Record the new local expiry (anchored at `t0`); clear any skew poison. | Keep the row (the database renewed it) but record **no** local expiry; poison generation with `PgGenerateError::ClockSkew`; re-check after the 30 s backoff. | Treat like a transient heartbeat error: record no local expiry, leave the skew state as it was, re-check after the 30 s backoff. |
+
+Never recording an expiry from an unverified sample is what keeps a wrong
+clock out of the deadlines: a clock that jumped a year ahead cannot push the
+wall-clock deadline a year out, so it cannot stretch how long the lease stays
+fresh or how far ahead a floor can reach. `is_poisoned()` reports `true` while
+skew-poisoned. `ClockSkew` is a distinct error, not `MachineIdLeaseLost`,
+because the lease is still held and the remedy is different: fix the clock,
+not wait for a re-claim.
+
+**Check-after generation.** `PgIdGenerator` confirms freshness both before and
+*after* stamping an ID, and discards the ID if the second check fails. The
+stamp's clock reading precedes the second check, so no ID that is returned was
+stamped after the self-poison deadline, however long the thread was paused
+between the first check and the stamp. This removes in-flight generation from
+the timing budget (§6.1) for `PgIdGenerator`. Bare-lease callers get the same
+guarantee by following the bare-lease contract (§6.5): generate, then confirm
+`!is_poisoned()` before using the ID.
 
 **Why 5 s.** A healthy host disciplined by NTP sits within milliseconds of true
 time (cloud time services typically quote error bounds well under a
 millisecond), so 5 s leaves orders of magnitude of headroom, and a 5 s
 disagreement between an application host and its database means something is
-seriously wrong. Invariant 4 (§6.4) confirms 5 s is also tight enough to keep
-the thinnest deadline gap safe.
+seriously wrong. Invariant 4 (§6.4) confirms 5 s is also tight enough for the
+thinnest deadline gap.
+
+**What the guard does not cover.** Samples are points in time: a host whose
+clock steps between samples is caught at the next one (and a forward step
+larger than the remaining freshness poisons at once, §6.3). The database-derived
+seed (§6.5) makes a successor's own steps after its claim harmless on the crash
+path, and the release floor does the same on the graceful path, so what remains
+is a holder's clock stepping forward between samples and issuing
+future-stamped IDs before it is caught. That costs at most a parked row (next
+paragraph), never a duplicate.
 
 **Accepted consequence: a database clock fault stops the fleet.** If the
 database's clock drifts more than 5 s from correctly synchronized hosts, every
@@ -670,18 +791,18 @@ generation stops until the clock is fixed. This is deliberate: it fails closed,
 consistent with self-poison everywhere else, and a fault of that size should
 not go unnoticed.
 
-**Release parking.** One case slips between heartbeats. A forward clock jump
-larger than the lease's remaining freshness trips the wall-clock self-poison at
-once (§6.3), but a smaller one — up to `self_poison_after` — lets the holder
-issue future-stamped IDs until its next heartbeat notices. If it releases
-first, its floor lands well ahead of the database clock. The release statement
-(§4.4) therefore parks any floor more than `max_clock_skew` ahead: the row
-stays unclaimable until the database clock reaches it, so no successor
-inherits the wait. The cost is one machine ID, held for at most about
-`self_poison_after` (25 min): a `PgIdGenerator` issues nothing past its
-self-poison deadline, and a bare lease's floor is explicitly capped at it
-(§6.5), so neither floor can run further ahead than that deadline. Parking is
-the holder declaring its own deadline, the same principle as §3.1.
+**Release parking.** A forward clock step smaller than the lease's remaining
+freshness — up to `self_poison_after` — lets the holder issue future-stamped
+IDs until its next heartbeat notices. If it releases first, its floor lands
+ahead of the database clock. The release statement (§4.4) therefore parks any
+floor more than T ahead: the row stays unclaimable until the database clock
+reaches it, so no successor inherits the wait. (A floor less than T ahead is
+inherited, at a cost of at most about 2T plus one window, §6.5.) Parking costs
+one machine ID, held for at most about `self_poison_after` (25 min) plus T:
+every floor source is bounded by the self-poison deadline (a recorded floor
+because nothing is stamped past it, an estimated one because only fresh
+readings count), and that deadline is only ever set from a verified sample.
+Parking is the holder declaring its own deadline, the same principle as §3.1.
 
 ---
 
@@ -700,9 +821,11 @@ the holder declaring its own deadline, the same principle as §3.1.
 | **All machine IDs held** | Claim returns 0 rows → `NoMachineIdAvailable`. |
 | **Graceful release, successor claims within the same window** | The successor inherits the floor and its generator waits for the next window before its first ID (§6.5). No collision. |
 | **Release does not land** (runtime shuts down first) | The row is held to its deadline; the deadline gap separates the successor (§6.3). No collision. |
-| **Claim-and-release without issuing** | The release passes no floor; `GREATEST` keeps the predecessor's (§4.4). No collision. |
+| **Claim-and-release without issuing** | The release carries at most the seed's floor; `GREATEST` never lowers the predecessor's (§4.4). No collision. |
 | **Host clock more than 5 s off at boot** | `build()` fails with `PgLeaseError::ClockSkew` and releases the row, floor intact (§6.6). |
-| **Host clock drifts or steps more than 5 s during a lease** | The next heartbeat poisons generation with `ClockSkew` until the clock is back in range; a large forward step poisons at once via the wall-clock check (§6.3). A floor written in between is parked, not inherited (§6.6). |
+| **Host clock drifts or steps more than 5 s during a lease** | The next heartbeat poisons generation with `ClockSkew` (recording no expiry from the bad clock) until the clock is back in range; a forward step larger than the remaining freshness poisons at once via the wall-clock check (§6.3). A floor released in between is parked if it is more than 5 s ahead of the database, and otherwise inherited at a cost of a wait of at most about 11 s (§6.5, §6.6). |
+| **Successor's clock steps back after its claim** | Its seed bounds it from below on both paths (release floor, database-derived floor), so it waits rather than stamping old windows; `PgIdGenerator` re-checks freshness at least every window while waiting (§6.5). |
+| **Thread paused between freshness check and stamp** | `PgIdGenerator` re-checks freshness after stamping and discards the ID if the lease went stale (§6.6). No collision. |
 | **DB clock more than 5 s off** | Every claim fails and every generator poisons at its next heartbeat; ID generation stops until the clock is fixed. Deliberately fail-closed (§6.6). |
 
 ---
@@ -758,14 +881,41 @@ let generator = PgIdGenerator::builder(pool)          // caller-provided PgPool
 let id = generator.generate()?;      // self-poisons if the lease is not provably fresh
 generator.machine_id();              // current leased machine ID (may change after a steal + re-claim)
 generator.is_poisoned();             // observability
-// Drop → best-effort fenced release, carrying the handoff floor
+// Drop → hands its generator's issued_through() to the lease, which releases
+//        (best-effort, fenced) carrying it as the handoff floor
 ```
 
+A bare lease, for callers that build their own generator (§6.5):
+
+```rust
+let lease = PgMachineIdLease::builder(pool).build().await?;
+let mut claim = lease.claim();                       // LeaseClaim: one consistent snapshot
+let mut generator = claim.generator_builder().build(); // machine ID + seed applied
+
+// For each ID: rebuild on a new claim, then generate, then confirm.
+if lease.claim().number() != claim.number() {
+    claim = lease.claim();
+    generator = claim.generator_builder().build();
+}
+let id = generator.generate()?;
+if lease.is_poisoned() { /* discard id: the lease is not provably fresh */ }
+
+// Before dropping, hand over the exact floor (otherwise the lease estimates it).
+if let Some(ms) = generator.issued_through() { lease.record_issued_through(ms); }
+drop(lease);
+```
+
+`LeaseClaim`: `machine_id()`, `issued_through() -> Option<u64>` (the seed),
+`number() -> u64` (local claim counter), `generator_builder() ->
+IdGeneratorBuilder` (default epoch; `.epoch(..)` to change it before `build()`).
+
 `PgLeaseError`: `Database` | `NoMachineIdAvailable` | `TableNotSeeded` |
-`InvalidSchemaName` | `ClockSkew { offset_ms }` (host minus database; §6.6).
+`InvalidSchemaName` | `ClockSkew { offset_ms, rtt_ms }` (§6.6).
 `PgGenerateError`: `EpochExhausted` (permanent) | `MachineIdLeaseLost`
-(poisoned; retry after re-claim) | `ClockSkew { offset_ms }` (lease held, clock
-out of tolerance; resumes once a heartbeat passes the check).
+(poisoned; retry after re-claim) | `ClockSkew { offset_ms, rtt_ms }` (lease
+held, clock out of tolerance; resumes once a sample is verified). `offset_ms`
+is the midpoint estimate, host minus database (positive: host ahead); `rtt_ms`
+is the bracket width.
 
 Core additions in `snowdrop-id` (§6.5):
 
