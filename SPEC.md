@@ -176,7 +176,10 @@ timestamps its previous incarnation issued, it can reissue old
 `(timestamp, sequence)` pairs — the same hazard exists in Snowflake.
 Deployments SHOULD mitigate by waiting for clock synchronization (e.g.,
 NTP sync) before serving, and MAY persist `last_ts` across restarts and
-apply the hold rule to the persisted value.
+apply the hold rule to the persisted value. A deployment that persists
+`last_ts` without the sequence value needs to treat the persisted window
+as exhausted (§5.4), resuming as if `seq = 2²² − 1`; applying the hold
+rule with `seq = 0` would reissue that window's IDs.
 
 ### 5.4 Sequence exhaustion
 
