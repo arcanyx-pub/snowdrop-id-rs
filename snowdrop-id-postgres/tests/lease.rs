@@ -341,6 +341,41 @@ async fn bare_lease_confirms_claim_generator_ids() {
     assert_eq!(released.floor, Some(window_end(last.unwrap())));
 }
 
+/// Callers that take the claim per request share its one generator, so IDs
+/// issued concurrently under one claim never repeat.
+#[tokio::test]
+async fn per_request_claims_never_repeat_ids() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_per_request";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let lease = lease(&pool, schema).await;
+    align_to_window_start().await;
+    let ids: Vec<Id> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    (0..500)
+                        .map(|_| {
+                            let claim = lease.claim();
+                            lease
+                                .confirm(&claim, claim.generator().generate().unwrap())
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    let distinct: HashSet<Id> = ids.iter().copied().collect();
+    assert_eq!(distinct.len(), ids.len(), "an ID repeated under one claim");
+}
+
 /// Confirmation rejects IDs from a generator built without the claim's seed or
 /// for another machine ID, and a rejected ID never reaches the floor.
 #[tokio::test]
