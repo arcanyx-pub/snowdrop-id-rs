@@ -5,10 +5,13 @@
 //! when it is unset. The table name is fixed, so each test isolates itself in a
 //! distinct schema and drops it on entry.
 
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use snowdrop_id_postgres::{PgIdGenerator, PgLeaseError, PgMachineIdLease};
+use snowdrop_id::{Epoch, Id, IdGenerator, MachineId};
+use snowdrop_id_postgres::{PgGenerateError, PgIdGenerator, PgLeaseError, PgMachineIdLease};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 async fn pool() -> Option<PgPool> {
     match std::env::var("SNOWDROP_TEST_PG_URL") {
@@ -36,48 +39,371 @@ async fn drop_schema(pool: &PgPool, schema: &str) {
     .expect("drop schema failed");
 }
 
+/// Creates and seeds the lease table through the published migration SQL.
+async fn provision(pool: &PgPool, schema: &str) {
+    let ddl = PgMachineIdLease::schema_sql_with_schema(schema).unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+        .execute(pool)
+        .await
+        .unwrap();
+    let seed = PgMachineIdLease::seeding_sql_with_schema(schema).unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn lease(pool: &PgPool, schema: &str) -> PgMachineIdLease {
+    PgMachineIdLease::builder(pool.clone())
+        .schema_name(schema)
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+}
+
+async fn generator(pool: &PgPool, schema: &str) -> PgIdGenerator {
+    PgIdGenerator::builder(pool.clone())
+        .schema_name(schema)
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+}
+
+/// The database clock, as Unix milliseconds.
+async fn db_now_ms(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A lease row as the tests inspect it.
+#[derive(Debug, PartialEq, Eq)]
+struct Row {
+    claimed: bool,
+    /// `reclaimable_after` as Unix ms.
+    reclaimable_after_ms: Option<i64>,
+    floor: Option<i64>,
+}
+
+async fn row(pool: &PgPool, schema: &str, machine_id: i16) -> Row {
+    let (claimed, reclaimable_after_ms, floor) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT claimed_at IS NOT NULL, \
+                (EXTRACT(EPOCH FROM reclaimable_after) * 1000)::bigint, \
+                issued_through_ms \
+         FROM {} WHERE machine_id = $1",
+        qualified(schema)
+    )))
+    .bind(machine_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    Row {
+        claimed,
+        reclaimable_after_ms,
+        floor,
+    }
+}
+
+async fn set_floor(pool: &PgPool, schema: &str, machine_id: i16, floor: i64) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET issued_through_ms = $2 WHERE machine_id = $1",
+        qualified(schema)
+    )))
+    .bind(machine_id)
+    .bind(floor)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Polls until the detached release from a dropped lease has landed.
+async fn wait_released(pool: &PgPool, schema: &str, machine_id: i16) -> Row {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = row(pool, schema, machine_id).await;
+        if !row.claimed {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "machine ID {machine_id} never released"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The last Unix millisecond of `id`'s timestamp window.
+fn window_end(id: Id) -> i64 {
+    (id.window_start_ms(Epoch::DEFAULT) + 1023) as i64
+}
+
+/// Sleeps until just after the next timestamp window starts on this host's
+/// clock, so what follows has most of a window to land in.
+async fn align_to_window_start() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let into_window = (now - Epoch::DEFAULT.unix_ms()) % 1024;
+    tokio::time::sleep(Duration::from_millis(1024 - into_window + 5)).await;
+}
+
+// --- A database clock that is wrong for one pool only. ----------------------
+//
+// The lease SQL calls `clock_timestamp()` and `NOW()` unqualified, so a pool
+// whose `search_path` puts a schema defining its own versions ahead of
+// `pg_catalog` sees a shifted (and optionally slow) database clock.
+
+/// Installs a controllable clock in `schema`: `offset_ms` is added to every
+/// reading, and each `clock_timestamp()` call first sleeps `sleep_s`.
+async fn install_clock(pool: &PgPool, schema: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE \"{schema}\".test_clock (offset_ms BIGINT NOT NULL, sleep_s FLOAT8 NOT NULL); \
+         INSERT INTO \"{schema}\".test_clock VALUES (0, 0); \
+         CREATE FUNCTION \"{schema}\".clock_timestamp() RETURNS timestamptz \
+         LANGUAGE plpgsql VOLATILE AS $$ \
+         DECLARE c \"{schema}\".test_clock; \
+         BEGIN \
+             SELECT * INTO c FROM \"{schema}\".test_clock; \
+             PERFORM pg_catalog.pg_sleep(c.sleep_s); \
+             RETURN pg_catalog.clock_timestamp() + c.offset_ms * INTERVAL '1 millisecond'; \
+         END $$; \
+         CREATE FUNCTION \"{schema}\".now() RETURNS timestamptz \
+         LANGUAGE sql STABLE AS $$ \
+             SELECT pg_catalog.now() + offset_ms * INTERVAL '1 millisecond' \
+             FROM \"{schema}\".test_clock \
+         $$;"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_clock(pool: &PgPool, schema: &str, offset_ms: i64, sleep_s: f64) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".test_clock SET offset_ms = $1, sleep_s = $2"
+    )))
+    .bind(offset_ms)
+    .bind(sleep_s)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A pool that resolves `clock_timestamp()` and `NOW()` to `schema`'s clock.
+async fn clock_pool(schema: &str) -> PgPool {
+    let url = std::env::var("SNOWDROP_TEST_PG_URL").unwrap();
+    let options: PgConnectOptions = url.parse().unwrap();
+    let options = options.options([("search_path", format!("\"{schema}\",pg_catalog"))]);
+    PgPoolOptions::new().connect_with(options).await.unwrap()
+}
+
+// --- Leasing ----------------------------------------------------------------
+
+/// A released machine ID is reusable at once, and its next holder inherits the
+/// releaser's floor.
 #[tokio::test]
 async fn leases_lowest_free_and_releases_on_drop() {
     let Some(pool) = pool().await else { return };
     let schema = "snowdrop_test_release";
     drop_schema(&pool, schema).await;
 
-    let a = PgMachineIdLease::builder(pool.clone())
+    let a = PgIdGenerator::builder(pool.clone())
         .schema_name(schema)
         .unwrap()
         .auto_provision(true)
         .build()
         .await
         .unwrap();
-    let b = PgMachineIdLease::builder(pool.clone())
-        .schema_name(schema)
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let b = lease(&pool, schema).await;
     assert_eq!(a.machine_id().get(), 0);
     assert_eq!(b.machine_id().get(), 1);
     assert!(!a.is_poisoned());
+    let last = a.generate_async().await.unwrap();
 
-    // Dropping best-effort releases the row; machine ID 0 becomes leasable
-    // again. Poll to allow the detached release task to land.
+    // Dropping best-effort releases the row, carrying the end of the last
+    // window `a` issued in as the floor, and leaves it claimable at once.
     drop(a);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let c = PgMachineIdLease::builder(pool.clone())
-            .schema_name(schema)
-            .unwrap()
-            .build()
-            .await
-            .unwrap();
-        if c.machine_id().get() == 0 {
-            break;
-        }
-        drop(c);
-        assert!(Instant::now() < deadline, "machine ID 0 never released");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let released = wait_released(&pool, schema, 0).await;
+    assert_eq!(released.floor, Some(window_end(last)));
+    assert_eq!(released.reclaimable_after_ms, None);
+
+    let c = lease(&pool, schema).await;
+    assert_eq!(c.machine_id().get(), 0);
+    let seed = c.claim().issued_through().unwrap();
+    assert!(
+        seed as i64 >= window_end(last),
+        "successor must inherit the floor"
+    );
 }
+
+/// A machine ID released and re-claimed within one window must not let the new
+/// holder repeat the first holder's IDs (docs §6.5).
+#[tokio::test]
+async fn release_then_reclaim_never_repeats_ids() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_handoff";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let a = generator(&pool, schema).await;
+    align_to_window_start().await;
+    let mut a_ids = Vec::new();
+    for _ in 0..5 {
+        a_ids.push(a.generate().unwrap());
+    }
+    drop(a);
+    let released = wait_released(&pool, schema, 0).await;
+    let last_a = *a_ids.last().unwrap();
+    assert_eq!(released.floor, Some(window_end(last_a)));
+
+    let b = generator(&pool, schema).await;
+    assert_eq!(b.machine_id().get(), 0, "the released machine ID is reused");
+    assert!(b.lease().claim().issued_through().unwrap() as i64 >= window_end(last_a));
+    let mut b_ids = Vec::new();
+    for _ in 0..5 {
+        b_ids.push(b.generate_async().await.unwrap());
+    }
+
+    let max_a_window = a_ids.iter().map(|id| id.timestamp()).max().unwrap();
+    for id in &b_ids {
+        assert_eq!(id.machine_id().get(), 0);
+        assert!(
+            id.timestamp() > max_a_window,
+            "B issued in window {} but A issued through window {max_a_window}",
+            id.timestamp()
+        );
+    }
+    let all: HashSet<Id> = a_ids.iter().chain(&b_ids).copied().collect();
+    assert_eq!(all.len(), 10, "no ID may repeat across the handoff");
+}
+
+/// A claim that issues nothing releases its seed, which never lowers the floor;
+/// a stale floor is raised to the database-derived seed.
+#[tokio::test]
+async fn claim_and_release_without_issuing_keeps_the_floor() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_monotonic";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    // A floor slightly ahead of the database clock (but within the skew
+    // tolerance, so the release does not park it).
+    let floor = db_now_ms(&pool).await + 3_000;
+    set_floor(&pool, schema, 0, floor).await;
+    let l = lease(&pool, schema).await;
+    assert_eq!(l.machine_id().get(), 0);
+    assert_eq!(l.claim().issued_through(), Some(floor as u64));
+    drop(l);
+    let released = wait_released(&pool, schema, 0).await;
+    assert_eq!(released.floor, Some(floor));
+    assert_eq!(released.reclaimable_after_ms, None);
+
+    // A floor far in the past is raised to the claim's seed.
+    set_floor(&pool, schema, 0, 1).await;
+    let before = db_now_ms(&pool).await;
+    let l = lease(&pool, schema).await;
+    let seed = l.claim().issued_through().unwrap() as i64;
+    assert!(seed >= before - 5_000 - 1024);
+    drop(l);
+    assert_eq!(wait_released(&pool, schema, 0).await.floor, Some(seed));
+}
+
+/// The bare-lease flow: generator from the claim, every ID confirmed, and the
+/// release floor is exactly the last confirmed window.
+#[tokio::test]
+async fn bare_lease_confirms_claim_generator_ids() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_bare";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let lease = lease(&pool, schema).await;
+    let claim = lease.claim();
+    assert_eq!(claim.number(), lease.claim_number());
+    assert_eq!(claim.machine_id(), lease.machine_id());
+    assert!(claim.issued_through().is_some());
+
+    let generator = claim.generator();
+    let mut last = None;
+    for _ in 0..3 {
+        let id = lease
+            .confirm(&claim, generator.generate().unwrap())
+            .unwrap();
+        assert_eq!(id.machine_id(), claim.machine_id());
+        last = Some(id);
+    }
+    drop(lease);
+    let released = wait_released(&pool, schema, 0).await;
+    assert_eq!(released.floor, Some(window_end(last.unwrap())));
+}
+
+/// Confirmation rejects IDs from a generator built without the claim's seed or
+/// for another machine ID, and a rejected ID never reaches the floor.
+#[tokio::test]
+async fn confirm_rejects_unseeded_or_wrong_machine_generators() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_confirm";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    // Row 0 carries a floor a little ahead of the clock, as after a handoff.
+    let floor = db_now_ms(&pool).await + 2_500;
+    set_floor(&pool, schema, 0, floor).await;
+    let a = lease(&pool, schema).await;
+    let a_claim = a.claim();
+    assert_eq!(a_claim.machine_id().get(), 0);
+    let unseeded = IdGenerator::builder(a_claim.machine_id()).build();
+    assert_eq!(
+        a.confirm(&a_claim, unseeded.generate().unwrap()),
+        Err(PgGenerateError::MachineIdLeaseLost)
+    );
+
+    let b = lease(&pool, schema).await;
+    let b_claim = b.claim();
+    assert_eq!(b_claim.machine_id().get(), 1);
+    let wrong_machine = IdGenerator::builder(MachineId::new(5).unwrap())
+        .issued_through(b_claim.issued_through().unwrap())
+        .build();
+    assert_eq!(
+        b.confirm(&b_claim, wrong_machine.generate().unwrap()),
+        Err(PgGenerateError::MachineIdLeaseLost)
+    );
+    // The claim's own generator passes.
+    let id = b_claim.generator().generate().unwrap();
+    assert_eq!(b.confirm(&b_claim, id), Ok(id));
+
+    drop(a);
+    assert_eq!(wait_released(&pool, schema, 0).await.floor, Some(floor));
+}
+
+/// Release parks a floor more than the skew tolerance ahead of the database
+/// clock until the database clock reaches it.
+#[tokio::test]
+async fn release_parks_a_far_future_floor() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_park";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let floor = db_now_ms(&pool).await + 3_600_000;
+    set_floor(&pool, schema, 0, floor).await;
+    let l = lease(&pool, schema).await;
+    assert_eq!(l.machine_id().get(), 0);
+    assert_eq!(l.claim().issued_through(), Some(floor as u64));
+    drop(l);
+
+    let released = wait_released(&pool, schema, 0).await;
+    assert_eq!(released.floor, Some(floor));
+    assert_eq!(released.reclaimable_after_ms, Some(floor));
+    // Parked, so the next claimer skips it.
+    assert_eq!(lease(&pool, schema).await.machine_id().get(), 1);
+}
+
+// --- Provisioning ---------------------------------------------------------------
 
 #[tokio::test]
 async fn all_ids_held_errors() {
@@ -87,16 +413,7 @@ async fn all_ids_held_errors() {
 
     // Provision via the published DDL/seed, then mark every row held far into the
     // future without acquiring any lease.
-    let ddl = PgMachineIdLease::schema_sql_with_schema(schema).unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
-        .execute(&pool)
-        .await
-        .unwrap();
-    let seed = PgMachineIdLease::seeding_sql_with_schema(schema).unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
-        .execute(&pool)
-        .await
-        .unwrap();
+    provision(&pool, schema).await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET claimed_at = NOW(), reclaimable_after = NOW() + INTERVAL '1 hour'",
         qualified(schema)
@@ -232,11 +549,89 @@ async fn concurrent_auto_provision_is_race_safe() {
         );
     }
     // Hold every lease alive while checking, so no ID is released and reused.
-    let ids: std::collections::HashSet<u16> = leases.iter().map(|l| l.machine_id().get()).collect();
+    let ids: HashSet<u16> = leases.iter().map(|l| l.machine_id().get()).collect();
     assert_eq!(
         ids.len(),
         12,
         "concurrent leases must get distinct machine IDs"
+    );
+}
+
+/// Creates a seeded lease table without the floor column, the shape an
+/// upgrade starts from.
+async fn create_pre_floor_table(pool: &PgPool, schema: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{schema}\"; \
+         CREATE TABLE {table} (machine_id SMALLINT PRIMARY KEY, \
+             claimed_at TIMESTAMPTZ, reclaimable_after TIMESTAMPTZ) WITH (fillfactor = 70); \
+         INSERT INTO {table} (machine_id) SELECT generate_series(0, 1023);",
+        table = qualified(schema)
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn has_floor_column(pool: &PgPool, schema: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 'snowdrop_machine_id_leases' \
+           AND column_name = 'issued_through_ms')",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A table without the floor column is upgraded by concurrent
+/// `auto_provision(true)` boots and by re-running `schema_sql()`.
+#[tokio::test]
+async fn upgrades_a_pre_floor_table() {
+    let Some(pool) = pool().await else { return };
+
+    let schema = "snowdrop_test_upgrade_auto";
+    drop_schema(&pool, schema).await;
+    create_pre_floor_table(&pool, schema).await;
+    assert!(!has_floor_column(&pool, schema).await);
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let pool = pool.clone();
+        handles.push(tokio::spawn(async move {
+            PgIdGenerator::builder(pool)
+                .schema_name("snowdrop_test_upgrade_auto")
+                .unwrap()
+                .auto_provision(true)
+                .build()
+                .await
+        }));
+    }
+    let mut generators = Vec::new();
+    for h in handles {
+        generators.push(h.await.unwrap().expect("concurrent upgrade should succeed"));
+    }
+    assert!(has_floor_column(&pool, schema).await);
+    let ids: HashSet<u16> = generators.iter().map(|g| g.machine_id().get()).collect();
+    assert_eq!(ids.len(), 6);
+    let id = generators[0].generate_async().await.unwrap();
+    let machine_id = id.machine_id().get() as i16;
+    drop(generators);
+    assert_eq!(
+        wait_released(&pool, schema, machine_id).await.floor,
+        Some(window_end(id))
+    );
+
+    let schema = "snowdrop_test_upgrade_sql";
+    drop_schema(&pool, schema).await;
+    create_pre_floor_table(&pool, schema).await;
+    provision(&pool, schema).await; // re-runs schema_sql + seeding_sql
+    assert!(has_floor_column(&pool, schema).await);
+    let g = generator(&pool, schema).await;
+    let id = g.generate_async().await.unwrap();
+    drop(g);
+    assert_eq!(
+        wait_released(&pool, schema, 0).await.floor,
+        Some(window_end(id))
     );
 }
 
@@ -283,21 +678,20 @@ async fn generator_stamps_leased_machine_id() {
 
 /// A row whose fencing token was rotated out from under a live lease (as a steal
 /// would do) must be detected on the next heartbeat, poisoning the lease and
-/// driving a re-claim onto a fresh machine ID.
+/// driving a re-claim onto a fresh machine ID, which the generator follows.
 #[tokio::test]
 async fn detects_stolen_lease_and_reacquires() {
     let Some(pool) = pool().await else { return };
     let schema = "snowdrop_test_stolen";
     drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
 
-    let lease = PgMachineIdLease::builder(pool.clone())
-        .schema_name(schema)
-        .unwrap()
-        .auto_provision(true)
-        .build()
-        .await
-        .unwrap();
+    let generator = generator(&pool, schema).await;
+    let lease = generator.lease();
     assert_eq!(lease.machine_id().get(), 0);
+    let first_claim = lease.claim_number();
+    let before = generator.generate_async().await.unwrap();
+    assert_eq!(before.machine_id().get(), 0);
 
     // Simulate a steal: rotate machine ID 0's claimed_at so the lease's stored
     // fencing token no longer matches, and hold the row so re-claim must land on
@@ -326,4 +720,165 @@ async fn detects_stolen_lease_and_reacquires() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    assert_ne!(lease.claim_number(), first_claim);
+    let after = generator.generate_async().await.unwrap();
+    assert_eq!(after.machine_id().get(), 1);
+}
+
+// --- Clock-skew guard -------------------------------------------------------
+
+/// `build()` refuses a host whose clock disagrees with the database's, in
+/// either direction, and releases the row it claimed with its floor intact.
+#[tokio::test]
+async fn build_fails_on_clock_skew_and_releases_the_row() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_skew_build";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    // Behind both the real and the shifted database clocks, so the floor-less
+    // release leaves the row claimable at once rather than parked.
+    let floor = db_now_ms(&pool).await - 120_000;
+    set_floor(&pool, schema, 0, floor).await;
+    let skewed = clock_pool(schema).await;
+
+    // Positive offsets put the database ahead, so the host is behind.
+    for db_ahead_ms in [60_000i64, -60_000] {
+        set_clock(&pool, schema, db_ahead_ms, 0.0).await;
+        let result = PgMachineIdLease::builder(skewed.clone())
+            .schema_name(schema)
+            .unwrap()
+            .build()
+            .await;
+        match result {
+            Err(PgLeaseError::ClockSkew { offset_ms, rtt_ms }) => {
+                assert!(
+                    (offset_ms + db_ahead_ms).abs() < 2_000,
+                    "offset {offset_ms} ms for a database {db_ahead_ms} ms ahead"
+                );
+                assert!(rtt_ms >= 0);
+            }
+            other => panic!("expected ClockSkew, got {other:?}"),
+        }
+        // The release is awaited by `build()`: no polling needed.
+        assert_eq!(
+            row(&pool, schema, 0).await,
+            Row {
+                claimed: false,
+                reclaimable_after_ms: None,
+                floor: Some(floor),
+            }
+        );
+    }
+
+    // With the clocks in agreement, the same pool claims the same row.
+    set_clock(&pool, schema, 0, 0.0).await;
+    let l = lease(&skewed, schema).await;
+    assert_eq!(l.machine_id().get(), 0);
+    assert!(!l.is_poisoned());
+}
+
+/// A claim whose round trip is too slow to judge is re-sampled, and succeeds
+/// once a re-sample is verified.
+#[tokio::test]
+async fn build_resamples_an_inconclusive_claim() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_skew_slow";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    // The claim statement reads the clock three times (≥ 9 s, wider than the
+    // 2 × 5 s tolerance allows); a bare re-sample reads it once (3 s).
+    set_clock(&pool, schema, 0, 3.0).await;
+    let slow = clock_pool(schema).await;
+
+    let started = Instant::now();
+    let l = lease(&slow, schema).await;
+    assert!(started.elapsed() >= Duration::from_secs(12));
+    assert_eq!(l.machine_id().get(), 0);
+    assert!(!l.is_poisoned());
+    let claim = l.claim();
+    let id = l
+        .confirm(&claim, claim.generator().generate().unwrap())
+        .unwrap();
+    assert_eq!(id.machine_id().get(), 0);
+}
+
+/// A claim that is never verified fails like a skewed one.
+#[tokio::test]
+async fn build_fails_when_every_sample_is_inconclusive() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_skew_never";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    let floor = db_now_ms(&pool).await - 1_000;
+    set_floor(&pool, schema, 0, floor).await;
+    // Every clock read takes 6 s, so no bracket is ever narrow enough.
+    set_clock(&pool, schema, 0, 6.0).await;
+    let slow = clock_pool(schema).await;
+
+    let result = PgMachineIdLease::builder(slow)
+        .schema_name(schema)
+        .unwrap()
+        .build()
+        .await;
+    match result {
+        Err(PgLeaseError::ClockSkew { rtt_ms, .. }) => assert!(rtt_ms >= 6_000),
+        other => panic!("expected ClockSkew, got {other:?}"),
+    }
+    let row = row(&pool, schema, 0).await;
+    assert!(!row.claimed);
+    assert_eq!(row.floor, Some(floor));
+}
+
+/// A heartbeat that finds the clocks disagreeing poisons generation with
+/// `ClockSkew`; a later verified heartbeat restores it.
+#[tokio::test]
+async fn heartbeat_skew_poisons_then_recovers() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_skew_heartbeat";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    let skewed = clock_pool(schema).await;
+
+    let generator = generator(&skewed, schema).await;
+    let machine_id = generator.machine_id();
+    generator.generate_async().await.unwrap();
+
+    // The first heartbeat (20 s after the claim) sees the database 60 s ahead.
+    set_clock(&pool, schema, 60_000, 0.0).await;
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        match generator.generate_async().await {
+            Err(PgGenerateError::ClockSkew { offset_ms, .. }) => {
+                assert!((offset_ms + 60_000).abs() < 2_000, "offset {offset_ms}");
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => panic!("expected ClockSkew, got {e:?}"),
+        }
+        assert!(Instant::now() < deadline, "heartbeat never reported skew");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(generator.is_poisoned());
+    assert_eq!(
+        generator.machine_id(),
+        machine_id,
+        "the lease is still held"
+    );
+
+    // The next heartbeat (30 s backoff) is verified and clears the poison.
+    set_clock(&pool, schema, 0, 0.0).await;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let id = loop {
+        if let Ok(id) = generator.generate_async().await {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "generation never recovered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(id.machine_id(), machine_id);
+    assert!(!generator.is_poisoned());
 }
