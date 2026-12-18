@@ -41,7 +41,8 @@ for a custom schema, `CREATE` on the database) that many production roles lack:
 - **Out-of-the-box:** `auto_provision(true)` creates the schema, table, and seed
   rows on boot, race-safely across many instances starting at once.
 - **Migrations:** run `schema_sql()` (DDL) then `seeding_sql()` (seed) once; both
-  are idempotent.
+  are idempotent. The role running `schema_sql()` must own the table, since it
+  ends with an `ALTER TABLE`.
 - **Declarative (e.g. Atlas):** feed `schema_sql()`'s output to your tool as the
   desired schema, and run `seeding_sql()` as a deploy step (such tools don't
   manage row data).
@@ -55,11 +56,13 @@ dedicated (quoted) schema for an isolated ID space.
 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`), or let `auto_provision(true)` add
 it on boot; either way the `ALTER TABLE` needs the role to own the table.
 0.3 and 0.4 holders must not share a lease table: 0.3 neither writes nor
-honors the handoff floor.
+honors the handoff floor. Stop every 0.3 holder, then wait about 15 seconds
+before starting 0.4 holders, so none of them can repeat IDs a 0.3 holder
+issued in its last windows.
 
 ## Handoffs and clocks
 
-- **Handoff wait.** A released machine ID is claimable at once, and its
+- **Handoff wait.** A released machine ID is normally claimable at once, and its
   release records the last timestamp window the holder issued in. The next
   holder issues only in later windows, so its first ID may wait for up to a
   window (longer only if the two hosts' clocks disagree: about 11 s at worst).
@@ -72,7 +75,9 @@ honors the handoff floor.
 - **Bare leases.** If you build your own generator from a `PgMachineIdLease`,
   take it from `lease.claim().generator()`, rebuild it when
   `lease.claim_number()` changes, and pass every ID through
-  `lease.confirm(&claim, id)` before using it.
+  `lease.confirm(&claim, id)` before using it. Build exactly one generator per
+  claim and share it; two generators from one claim issue identical IDs, which
+  `confirm` cannot tell apart.
 
 See
 [`docs/pg-machine-id-leasing.md`](https://github.com/arcanyx-pub/snowdrop-id-rs/blob/main/docs/pg-machine-id-leasing.md)

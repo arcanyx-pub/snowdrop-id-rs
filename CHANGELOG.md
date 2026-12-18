@@ -11,20 +11,20 @@ Notable changes to the `snowdrop-id`, `snowdrop-id-cli`, and
 
 - The lease table gains an `issued_through_ms` column: re-run `schema_sql()`
   or use `auto_provision(true)` to add it. 0.3 and 0.4 holders must not share
-  a lease table (#13).
+  a lease table ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13)).
 
 ### Fixed
 
 - A machine ID released and re-claimed within one 1024 ms window could repeat
   the previous holder's IDs; a release now hands the next holder a floor to
-  wait out (#13).
+  wait out ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13)).
 
 ### Added
 
 - Clock-skew guard: leasing fails with `ClockSkew` while a host's clock is
-  more than 5 s off the database's (#13).
+  more than 5 s off the database's ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13)).
 - Bare-lease claims with per-ID confirmation (`PgMachineIdLease::claim`,
-  `confirm`), and `issued_through` seeding in the core `IdGenerator` (#13).
+  `confirm`), and `issued_through` seeding in the core `IdGenerator` ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13)).
 
 ## [0.3.0] - 2026-07-16
 
