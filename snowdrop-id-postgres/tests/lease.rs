@@ -677,8 +677,9 @@ async fn generator_stamps_leased_machine_id() {
 }
 
 /// A row whose fencing token was rotated out from under a live lease (as a steal
-/// would do) must be detected on the next heartbeat, poisoning the lease and
-/// driving a re-claim onto a fresh machine ID, which the generator follows.
+/// would do) must be detected on the next heartbeat, poisoning the lease at
+/// once and driving a re-claim onto a fresh machine ID, which the generator
+/// follows.
 #[tokio::test]
 async fn detects_stolen_lease_and_reacquires() {
     let Some(pool) = pool().await else { return };
@@ -686,6 +687,7 @@ async fn detects_stolen_lease_and_reacquires() {
     drop_schema(&pool, schema).await;
     provision(&pool, schema).await;
 
+    let started = Instant::now();
     let generator = generator(&pool, schema).await;
     let lease = generator.lease();
     assert_eq!(lease.machine_id().get(), 0);
@@ -694,35 +696,106 @@ async fn detects_stolen_lease_and_reacquires() {
     assert_eq!(before.machine_id().get(), 0);
 
     // Simulate a steal: rotate machine ID 0's claimed_at so the lease's stored
-    // fencing token no longer matches, and hold the row so re-claim must land on
-    // the next free ID (1).
+    // fencing token no longer matches, and hold every row so the re-claim
+    // cannot succeed yet.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET claimed_at = NOW() + INTERVAL '1 second', \
-         reclaimable_after = NOW() + INTERVAL '1 hour' WHERE machine_id = 0",
+         reclaimable_after = NOW() + INTERVAL '1 hour'",
         qualified(schema)
     )))
     .execute(&pool)
     .await
     .unwrap();
 
-    // The background task heartbeats ~20s after claim; wait for it to notice the
-    // fencing mismatch and re-acquire a different ID.
-    let deadline = Instant::now() + Duration::from_secs(40);
-    loop {
-        if lease.machine_id().get() == 1 && !lease.is_poisoned() {
-            break;
-        }
+    // The first heartbeat (20 s after the claim) notices the fencing mismatch
+    // and must poison the lease then, well before the claim's own 45 s
+    // deadline would.
+    while !lease.is_poisoned() {
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "lease not poisoned by the detected steal"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        generator.generate_async().await,
+        Err(PgGenerateError::MachineIdLeaseLost)
+    );
+    assert_eq!(
+        lease.claim_number(),
+        first_claim,
+        "nothing was free to claim"
+    );
+
+    // Free machine ID 1; the re-claim lands on it and generation resumes.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET claimed_at = NULL, reclaimable_after = NULL WHERE machine_id = 1",
+        qualified(schema)
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lease.machine_id().get() != 1 || lease.is_poisoned() {
         assert!(
             Instant::now() < deadline,
-            "lease did not detect the steal and re-acquire (machine_id={}, poisoned={})",
+            "lease did not re-acquire (machine_id={}, poisoned={})",
             lease.machine_id().get(),
             lease.is_poisoned(),
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_ne!(lease.claim_number(), first_claim);
     let after = generator.generate_async().await.unwrap();
     assert_eq!(after.machine_id().get(), 1);
+}
+
+/// A steal whose thief released gracefully makes the holder re-claim the same
+/// machine ID; the generator must rebuild from the new claim and issue above
+/// the thief's floor.
+#[tokio::test]
+async fn same_machine_id_reclaim_follows_the_thief_floor() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_same_id";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let generator = generator(&pool, schema).await;
+    let lease = generator.lease();
+    assert_eq!(lease.machine_id().get(), 0);
+    let first_claim = lease.claim_number();
+    generator.generate_async().await.unwrap();
+
+    // The "thief" claimed row 0 and released it with a floor that will still
+    // be a couple of seconds ahead when the first heartbeat (20 s after the
+    // claim) finds the steal and re-claims.
+    let thief_floor = db_now_ms(&pool).await + 22_000;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET claimed_at = NULL, reclaimable_after = NULL, issued_through_ms = $1 \
+         WHERE machine_id = 0",
+        qualified(schema)
+    )))
+    .bind(thief_floor)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while lease.claim_number() == first_claim {
+        assert!(Instant::now() < deadline, "steal never detected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(lease.machine_id().get(), 0, "re-claims the same machine ID");
+    assert_eq!(lease.claim().issued_through(), Some(thief_floor as u64));
+    let id = tokio::time::timeout(Duration::from_secs(15), generator.generate_async())
+        .await
+        .expect("generation hung")
+        .expect("generation must resume on the same machine ID");
+    assert_eq!(id.machine_id().get(), 0);
+    assert!(
+        id.window_start_ms(Epoch::DEFAULT) as i64 > thief_floor,
+        "issued at or below the thief's floor"
+    );
 }
 
 // --- Clock-skew guard -------------------------------------------------------
@@ -881,4 +954,105 @@ async fn heartbeat_skew_poisons_then_recovers() {
     };
     assert_eq!(id.machine_id(), machine_id);
     assert!(!generator.is_poisoned());
+}
+
+/// A background re-claim whose clock sample is skewed keeps the row but issues
+/// nothing until a heartbeat verifies the clock.
+#[tokio::test]
+async fn skewed_reclaim_is_poisoned_until_verified() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_skew_reclaim";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    let skewed = clock_pool(schema).await;
+
+    let generator = generator(&skewed, schema).await;
+    assert_eq!(generator.machine_id().get(), 0);
+    let first_claim = generator.lease().claim_number();
+    generator.generate_async().await.unwrap();
+
+    // Steal row 0 and hold it, and put the database clock 10 s ahead so the
+    // re-claim (of row 1) samples a skewed clock. (The re-claim's seed comes
+    // from that clock, so a larger offset would delay the first ID after
+    // recovery by as much.)
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET claimed_at = NOW() + INTERVAL '1 second', \
+         reclaimable_after = NOW() + INTERVAL '1 hour' WHERE machine_id = 0",
+        qualified(schema)
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_clock(&pool, schema, 10_000, 0.0).await;
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while generator.lease().claim_number() == first_claim {
+        assert!(Instant::now() < deadline, "steal never detected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(generator.machine_id().get(), 1);
+    assert!(
+        generator.is_poisoned(),
+        "unverified re-claim must be poisoned"
+    );
+    assert!(matches!(
+        generator.generate_async().await,
+        Err(PgGenerateError::ClockSkew { .. })
+    ));
+
+    // Clocks agree again: the new claim's first heartbeat (20 s) verifies it.
+    set_clock(&pool, schema, 0, 0.0).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let id = loop {
+        if let Ok(id) = generator.generate_async().await {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "generation never recovered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(id.machine_id().get(), 1);
+}
+
+/// Self-poison deadlines count from just before the claim statement (`t0`),
+/// not from when it returned: a slow but verified claim poisons 45 s after it
+/// started.
+#[tokio::test]
+async fn deadlines_count_from_before_the_claim_statement() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_anchor";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    // Three 1.5 s clock reads: the claim statement takes 4.5 s, and its sample
+    // (taken at most 4.5 s after t0) still verifies.
+    set_clock(&pool, schema, 0, 1.5).await;
+    let slow = clock_pool(schema).await;
+
+    let started = Instant::now();
+    let lease = lease(&slow, schema).await;
+    let claim_took = started.elapsed();
+    assert!(
+        claim_took >= Duration::from_secs(4) && claim_took < Duration::from_secs(6),
+        "claim took {claim_took:?}; expected one slow, verified statement"
+    );
+    assert!(!lease.is_poisoned());
+
+    // Two 6 s reads make every later sample inconclusive, so the first
+    // heartbeat extends nothing and the bootloop deadline stands.
+    set_clock(&pool, schema, 0, 6.0).await;
+    while !lease.is_poisoned() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "lease never poisoned"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let poisoned_at = started.elapsed();
+    // Anchored at t0 (just after `started`); anchoring after the statement
+    // would add its 4.5 s.
+    assert!(
+        poisoned_at >= Duration::from_secs(45) && poisoned_at < Duration::from_secs(47),
+        "poisoned {poisoned_at:?} after the claim started"
+    );
 }
