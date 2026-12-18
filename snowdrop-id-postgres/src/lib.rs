@@ -759,10 +759,10 @@ async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>, f
 }
 
 /// Re-claims any free machine ID after a lost lease, retrying until one is
-/// free, and publishes it as the lease's current claim. A claim whose clock sample is not
-/// verified is kept but poisoned with `ClockSkew`, and records no deadline, so
-/// it issues nothing until a heartbeat verifies the clock (docs §6.6). Returns
-/// the claim's `t0`.
+/// free, and publishes it as the lease's current claim. A claim whose clock
+/// sample is not verified is kept but poisoned with `ClockSkew`, and records no
+/// deadline, so it issues nothing until a heartbeat verifies the clock (docs
+/// §6.6). Returns the claim's `t0`.
 async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared) -> Anchor {
     loop {
         match claim_once(pool, claim_sql).await {
