@@ -47,7 +47,34 @@ for a custom schema, `CREATE` on the database) that many production roles lack:
   manage row data).
 
 The lease lives in `public` by default; `schema_name("…")` puts it in a
-dedicated (quoted) schema for an isolated ID space. See
+dedicated (quoted) schema for an isolated ID space.
+
+### Upgrading from 0.3
+
+0.4 adds an `issued_through_ms` column. Re-run `schema_sql()` (it appends
+`ALTER TABLE … ADD COLUMN IF NOT EXISTS`), or let `auto_provision(true)` add
+it on boot; either way the `ALTER TABLE` needs the role to own the table.
+0.3 and 0.4 holders must not share a lease table: 0.3 neither writes nor
+honors the handoff floor.
+
+## Handoffs and clocks
+
+- **Handoff wait.** A released machine ID is claimable at once, and its
+  release records the last timestamp window the holder issued in. The next
+  holder issues only in later windows, so its first ID may wait for up to a
+  window (longer only if the two hosts' clocks disagree: about 11 s at worst).
+  `generate()` blocks for that wait; async callers should use
+  `generate_async()`.
+- **Clock agreement.** Each host's clock must agree with the database's within
+  5 s. Claims and heartbeats check it: `build()` fails with
+  `PgLeaseError::ClockSkew`, and a running generator returns
+  `PgGenerateError::ClockSkew` until the clocks agree again.
+- **Bare leases.** If you build your own generator from a `PgMachineIdLease`,
+  take it from `lease.claim().generator()`, rebuild it when
+  `lease.claim_number()` changes, and pass every ID through
+  `lease.confirm(&claim, id)` before using it.
+
+See
 [`docs/pg-machine-id-leasing.md`](https://github.com/arcanyx-pub/snowdrop-id-rs/blob/main/docs/pg-machine-id-leasing.md)
 for the full design.
 
