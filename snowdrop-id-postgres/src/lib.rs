@@ -252,12 +252,21 @@ fn claim_seed(row_floor: Option<i64>, db_now_ms: i64) -> Option<u64> {
 
 // --- Claims & lease freshness state. -----------------------------------------
 
+/// Source of claim numbers, shared by every lease in the process so that no
+/// two claims share a number: a claim taken from one lease then fails
+/// `confirm` on any other (docs §6.5).
+static NEXT_CLAIM_NUMBER: AtomicU64 = AtomicU64::new(1);
+
+fn next_claim_number() -> u64 {
+    NEXT_CLAIM_NUMBER.fetch_add(1, Ordering::Relaxed)
+}
+
 /// One claim of a lease row, published as a unit (docs §6.5): identity is
 /// immutable; the generator, the deadlines, which verified heartbeats extend,
 /// and the confirmed high-water mark are updated atomically in place.
 struct ClaimState {
-    /// Local claim counter; changes on every claim, unlike the machine ID or
-    /// the fencing token.
+    /// Process-wide claim number; unique to this claim, unlike the machine ID
+    /// or the fencing token.
     number: u64,
     machine_id: MachineId,
     /// Fencing token for heartbeat/release `WHERE` clauses (docs §5).
@@ -286,11 +295,12 @@ struct ClaimState {
 
 impl ClaimState {
     /// A claim following `previous`, if any. On the same machine ID the
-    /// generator's seed also covers what the previous claim's generator
-    /// stamped, so in-process state stays monotonic even though the stored
-    /// floor would cover it too. Only the generator takes that value: the
-    /// previous generator may have stamped windows that failed confirmation,
-    /// which must not reach the claim's seed or its release floor.
+    /// generator is also seeded at or above what the previous claim's
+    /// generator has stamped so far, so it does not re-stamp those windows;
+    /// safety rests on the stored floor and the claim's seed (docs §6.5). Only
+    /// the generator takes that value: the previous generator may have stamped
+    /// windows that failed confirmation, which must not reach the claim's seed
+    /// or its release floor.
     fn new(
         number: u64,
         claimed: &Claimed,
@@ -739,7 +749,7 @@ async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>, f
             Ok(None) => {
                 // The lease was stolen (fencing token rotated).
                 claim.lost.store(true, Ordering::Release);
-                let t0 = reacquire(&pool, &claim_sql, &shared, claim.number + 1).await;
+                let t0 = reacquire(&pool, &claim_sql, &shared).await;
                 // A fresh claim is only valid for the bootloop grace (and an
                 // unverified one not at all), so heartbeat again promptly.
                 first_heartbeat_after(t0)
@@ -749,17 +759,22 @@ async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>, f
 }
 
 /// Re-claims any free machine ID after a lost lease, retrying until one is
-/// free, and publishes it as claim `number`. A claim whose clock sample is not
+/// free, and publishes it as the lease's current claim. A claim whose clock sample is not
 /// verified is kept but poisoned with `ClockSkew`, and records no deadline, so
 /// it issues nothing until a heartbeat verifies the clock (docs §6.6). Returns
 /// the claim's `t0`.
-async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared, number: u64) -> Anchor {
+async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared) -> Anchor {
     loop {
         match claim_once(pool, claim_sql).await {
             Ok(ClaimOutcome::Got(claimed)) => {
                 let previous = shared.current();
-                let claim =
-                    ClaimState::new(number, &claimed, shared.epoch, shared.base, Some(&previous));
+                let claim = ClaimState::new(
+                    next_claim_number(),
+                    &claimed,
+                    shared.epoch,
+                    shared.base,
+                    Some(&previous),
+                );
                 match claimed.sample {
                     Sample::Verified => {
                         claim.record_expiry(claimed.t0, BOOTLOOP_SELF_POISON);
@@ -836,7 +851,9 @@ async fn verify_claim_sample(pool: &PgPool, first: Sample) -> Result<(), PgLease
 /// ```
 ///
 /// Every handle to a claim shares the claim's one generator, so callers on
-/// any number of threads can take the claim this way.
+/// any number of threads can take the claim this way. On a hot path, keep the
+/// [`LeaseClaim`] and take it again only when
+/// [`claim_number`](Self::claim_number) changes.
 pub struct PgMachineIdLease {
     shared: Arc<LeaseShared>,
     pool: PgPool,
@@ -871,14 +888,16 @@ impl PgMachineIdLease {
         self.shared.current().machine_id
     }
 
-    /// The current claim: build a generator from it with
-    /// [`LeaseClaim::generator`], and confirm that generator's IDs against it.
+    /// The current claim: issue from its [`LeaseClaim::generator`], and
+    /// confirm that generator's IDs against it.
     pub fn claim(&self) -> LeaseClaim {
         LeaseClaim(self.shared.current())
     }
 
     /// The current claim's number, a cheap check for whether
-    /// [`claim`](Self::claim) has changed since a generator was built.
+    /// [`claim`](Self::claim) has changed since it was last taken. Numbers are
+    /// unique within the process, so claims of different leases never share
+    /// one.
     pub fn claim_number(&self) -> u64 {
         self.shared.claim_number.load(Ordering::Acquire)
     }
@@ -999,8 +1018,8 @@ impl LeaseClaim {
         self.0.machine_id
     }
 
-    /// The claim's number: a local counter that changes on every claim, so it
-    /// tells claims of the same machine ID apart.
+    /// The claim's number, unique within the process: it tells claims of the
+    /// same machine ID apart, and claims of different leases never share one.
     pub fn number(&self) -> u64 {
         self.0.number
     }
@@ -1012,9 +1031,10 @@ impl LeaseClaim {
         self.0.seed_ms
     }
 
-    /// The claim's generator, with its machine ID, the lease's epoch and the
-    /// seed applied. Every handle to the claim returns this same generator,
-    /// so it can be shared by everything issuing under the claim.
+    /// The claim's generator, with its machine ID and the lease's epoch,
+    /// seeded at or above the claim's seed. Every handle to the claim returns
+    /// this same generator, so it can be shared by everything issuing under
+    /// the claim.
     ///
     /// Its first ID may wait for the seed's window to pass (normally not at
     /// all, at most about a window after a handoff between agreeing clocks).
@@ -1072,8 +1092,8 @@ impl PgMachineIdLeaseBuilder {
 
     /// Sets the epoch of the ID space the lease serves (default
     /// [`Epoch::DEFAULT`]). [`confirm`](PgMachineIdLease::confirm) uses it to
-    /// convert an ID's timestamp window to wall-clock time, and
-    /// [`LeaseClaim::generator`] builds generators with it.
+    /// convert an ID's timestamp window to wall-clock time, and every claim's
+    /// [`LeaseClaim::generator`] uses it.
     pub fn epoch(mut self, epoch: Epoch) -> PgMachineIdLeaseBuilder {
         self.epoch = epoch;
         self
@@ -1118,7 +1138,7 @@ impl PgMachineIdLeaseBuilder {
 
         // `claim_once` returned after COMMIT, so the deadline is recorded for a
         // durable claim, anchored at the claim's own `t0`.
-        let claim = ClaimState::new(1, &claimed, self.epoch, base, None);
+        let claim = ClaimState::new(next_claim_number(), &claimed, self.epoch, base, None);
         claim.record_expiry(claimed.t0, BOOTLOOP_SELF_POISON);
         let shared = Arc::new(LeaseShared {
             claim_number: AtomicU64::new(claim.number),
@@ -1691,10 +1711,10 @@ mod tests {
             t0: Anchor::now(),
             sample: Sample::Verified,
         };
-        let claim = ClaimState::new(1, &claimed, Epoch::DEFAULT, base, None);
+        let claim = ClaimState::new(next_claim_number(), &claimed, Epoch::DEFAULT, base, None);
         claim.record_expiry(claimed.t0, valid_for);
         LeaseShared {
-            claim_number: AtomicU64::new(1),
+            claim_number: AtomicU64::new(claim.number),
             claim: Mutex::new(Arc::new(claim)),
             skewed: AtomicBool::new(false),
             skew_offset_ms: AtomicI64::new(0),
@@ -1745,8 +1765,25 @@ mod tests {
     fn confirm_rejects_a_superseded_claim() {
         let shared = shared_with_claim(None, Duration::from_secs(45));
         let claim = shared.current();
-        shared.claim_number.store(2, Ordering::Release);
+        shared
+            .claim_number
+            .store(next_claim_number(), Ordering::Release);
         assert_eq!(shared.confirm(&claim, id_at(unix_millis(), 7)), LOST);
+    }
+
+    #[test]
+    fn confirm_rejects_another_leases_claim() {
+        // Two leases holding the same machine ID, each with a fresh first claim.
+        let a = shared_with_claim(None, Duration::from_secs(45));
+        let b = shared_with_claim(None, Duration::from_secs(45));
+        let a_claim = a.current();
+        let b_claim = b.current();
+        assert_ne!(a_claim.number, b_claim.number);
+        let id = a_claim.generator.generate().unwrap();
+        assert_eq!(b.confirm(&a_claim, id), LOST);
+        assert_eq!(a.confirm(&a_claim, id), Ok(id));
+        let id = b_claim.generator.generate().unwrap();
+        assert_eq!(a.confirm(&b_claim, id), LOST);
     }
 
     #[test]

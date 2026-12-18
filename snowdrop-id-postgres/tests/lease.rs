@@ -341,6 +341,110 @@ async fn bare_lease_confirms_claim_generator_ids() {
     assert_eq!(released.floor, Some(window_end(last.unwrap())));
 }
 
+/// A `PgIdGenerator` issues from its lease's claim generator, so bare callers
+/// of the same lease never repeat its IDs.
+#[tokio::test]
+async fn pg_id_generator_and_bare_callers_share_the_claim_generator() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_shared_generator";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let generator = generator(&pool, schema).await;
+    let lease = generator.lease();
+    align_to_window_start().await;
+    let mut ids = HashSet::new();
+    for _ in 0..500 {
+        assert!(ids.insert(generator.generate().unwrap()), "an ID repeated");
+        let claim = lease.claim();
+        let id = lease
+            .confirm(&claim, claim.generator().generate().unwrap())
+            .unwrap();
+        assert!(ids.insert(id), "an ID repeated");
+    }
+}
+
+/// A claim kept from a dropped lease is not a claim of another lease, even one
+/// holding the same machine ID: confirmation rejects it.
+#[tokio::test]
+async fn confirm_rejects_a_claim_from_another_lease() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_foreign_claim";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let a = lease(&pool, schema).await;
+    let stale = a.claim();
+    drop(a);
+    wait_released(&pool, schema, 0).await;
+    let b = lease(&pool, schema).await;
+    assert_eq!(b.machine_id(), stale.machine_id());
+
+    let claim = b.claim();
+    for _ in 0..100 {
+        b.confirm(&claim, claim.generator().generate().unwrap())
+            .unwrap();
+        assert_eq!(
+            b.confirm(&stale, stale.generator().generate().unwrap()),
+            Err(PgGenerateError::MachineIdLeaseLost)
+        );
+    }
+}
+
+/// A re-claim of the same machine ID seeds its generator above what the
+/// previous claim's generator stamped, while the claim's own seed stays the
+/// database-derived one.
+#[tokio::test]
+async fn same_machine_id_reclaim_seeds_its_generator_above_the_previous_one() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_reclaim_seed";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let lease = lease(&pool, schema).await;
+    let first = lease.claim();
+    assert_eq!(first.machine_id().get(), 0);
+
+    // Make the row look stolen and released, floor untouched: the first
+    // heartbeat (20 s after the claim) finds the token gone and re-claims
+    // machine ID 0.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET claimed_at = NULL, reclaimable_after = NULL WHERE machine_id = 0",
+        qualified(schema)
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Keep issuing under the first claim until it is replaced. The test runs
+    // on one thread with the lease task, so nothing is stamped between the
+    // re-claim reading the first generator and publishing the new claim.
+    let mut issued = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while lease.claim_number() == first.number() {
+        // Fails once the heartbeat has found the steal; the ID is discarded.
+        if let Ok(id) = lease.confirm(&first, first.generator().generate().unwrap()) {
+            issued.push(id);
+        }
+        assert!(Instant::now() < deadline, "steal never detected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let first_through = first.generator().issued_through().unwrap();
+
+    let next = lease.claim();
+    assert_eq!(next.machine_id().get(), 0);
+    assert!(next.generator().issued_through().unwrap() >= first_through);
+    assert!(
+        next.issued_through().unwrap() < first_through,
+        "the claim's own seed is the database-derived one"
+    );
+    let id = lease
+        .confirm(&next, next.generator().generate().unwrap())
+        .unwrap();
+    let last_window = issued.iter().map(|id| id.timestamp()).max().unwrap();
+    assert!(id.timestamp() > last_window);
+}
+
 /// Callers that take the claim per request share its one generator, so IDs
 /// issued concurrently under one claim never repeat.
 #[tokio::test]
@@ -786,8 +890,8 @@ async fn detects_stolen_lease_and_reacquires() {
 }
 
 /// A steal whose thief released gracefully makes the holder re-claim the same
-/// machine ID; the generator must rebuild from the new claim and issue above
-/// the thief's floor.
+/// machine ID; the generator must move to the new claim and issue above the
+/// thief's floor.
 #[tokio::test]
 async fn same_machine_id_reclaim_follows_the_thief_floor() {
     let Some(pool) = pool().await else { return };
