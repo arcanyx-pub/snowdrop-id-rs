@@ -71,7 +71,7 @@ table. A worker claims the lowest free machine ID, a background task
 heartbeats to hold the lease, and the machine ID is released on drop (or
 reclaimed after the lease expires if the process dies). Every operation is a single
 pooled statement — no session state — so it works through PgBouncer in any
-pooling mode and survives a primary failover:
+pooling mode and survives a primary failover that loses no acknowledged commit:
 
 ```rust
 use snowdrop_id_postgres::PgIdGenerator;
@@ -88,7 +88,9 @@ used by two live workers at once. A released machine ID carries a floor to
 its next holder, whose first ID may wait for the next 1024 ms window so it
 never repeats the previous holder's IDs; async callers should use
 `generate_async()`. Each host's clock must agree with the database's within
-5 s, or leasing fails with `ClockSkew`. The lease table
+5 s, or leasing fails with `ClockSkew`. The database must keep every commit it
+acknowledges: after a primary fails, promote only a synchronous standby, never
+an asynchronous one. The lease table
 (`public.snowdrop_machine_id_leases` by default) must already exist — run
 `PgMachineIdLease::schema_sql()` + `seeding_sql()` in your migrations, or opt
 into automatic creation with `PgIdGenerator::builder(pool).auto_provision(true)`.
@@ -105,8 +107,8 @@ A dedicated, isolated ID space goes in its own `schema_name("…")`. See
 | `sqlx-postgres`, `sqlx-mysql`, `sqlx-sqlite` | `sqlx` `Type`/`Encode`/`Decode` as `BIGINT` |
 
 Machine-ID leasing from Postgres lives in the companion
-[`snowdrop-id-postgres`](snowdrop-id-postgres/) crate (pooler- and
-failover-safe).
+[`snowdrop-id-postgres`](snowdrop-id-postgres/) crate (no session state, so
+it works through any pooler).
 
 The core crate and CLI support Rust 1.85+; the `sqlx-*` features and the
 `snowdrop-id-postgres` crate require Rust 1.94+ via sqlx 0.9.

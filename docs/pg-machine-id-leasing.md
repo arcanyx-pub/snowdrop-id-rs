@@ -24,7 +24,8 @@ The design goal is a **no-footgun-by-default** module: a service with a
 Postgres database it already talks to should get correct, unique machine IDs
 by handing us a connection pool and nothing else — no static per-replica
 configuration, no coordination service, no operational sharp edges that only
-show up under a pooler or a failover.
+show up under a pooler, or under a failover that keeps every acknowledged
+commit (§6.7).
 
 The safety property everything below serves:
 
@@ -50,7 +51,8 @@ dies is separated from its successor by the deadline gap and a floor taken from
 the database clock at the claim (§6.3, §6.5), and a holder that releases
 gracefully hands its successor an explicit floor (§6.5). Both rely on every
 holder's clock agreeing with the database's, which the skew guard enforces
-(§6.6).
+(§6.6), and on the database keeping every commit it acknowledges, which the
+module cannot enforce and the deployment must provide (§6.7).
 
 ---
 
@@ -76,9 +78,10 @@ session ends. We are replacing it because it is a portability footgun:
 
 A lease **table** inverts all of this: every operation is a single autocommit
 statement with **no session state**, so it works under any pooling mode and
-survives failover (the lease is just a row, replicated like all data). It also
-lets the generator use the caller's ordinary `PgPool` instead of owning a
-dedicated connection — the single biggest deployability win here.
+survives a failover that keeps every acknowledged commit (the lease is just a
+row, replicated like all data; §6.7 covers replication that can lose one). It
+also lets the generator use the caller's ordinary `PgPool` instead of owning
+a dedicated connection — the single biggest deployability win here.
 
 The cost we take on: a table lease is **timeout-based**, so it can falsely
 declare a live-but-slow worker dead. Section 6 is entirely about making that
@@ -664,7 +667,14 @@ only the claim number on the hot path:
   bare counter as `claim_number()`, for the hot-path check). Its contract:
   issue from the current claim's generator, take the claim again whenever the
   claim number changes, and pass every ID through `confirm(&claim, id)` with
-  the claim whose generator stamped it.
+  the claim whose generator stamped it. It should also skip generation while
+  `is_poisoned()`, as `PgIdGenerator` does. An ID stamped then cannot be
+  confirmed, and if the host clock jumped forward past the lease's deadline,
+  the stamp moves the claim's shared generator into that future window, where
+  the hold rule (SPEC §5.3) keeps it once the clock is corrected: every ID
+  from the claim then fails confirmation (condition 3, §6.6) until the
+  claim's self-poison deadline reaches the end of that window, which after a
+  large jump is in effect the rest of the claim's life. That fails closed.
 
 **How long the successor waits.** Usually not at all. With agreeing clocks it
 waits at most the rest of one window, and only when it claims straight after a
@@ -850,6 +860,97 @@ ending after the self-poison deadline, and that deadline is only ever set from
 a verified sample.
 Parking is the holder declaring its own deadline, the same principle as §3.1.
 
+### 6.7 The durability assumption
+
+Everything above treats the lease table as the one record of who holds what. A
+holder acts on a claim or a heartbeat only once its `COMMIT` is acknowledged
+(§4.2, §4.3), and from then on assumes the row says what it wrote. So the
+database must **never lose a commit it has acknowledged**. If it does, coming
+back or failing over in a state from before that commit, holders act on rows
+that do not record them:
+
+- **A lost claim.** The row shows the machine ID free, or still under its
+  previous claim, while the holder issues under it. Another process can claim
+  it at once, or a previous holder still running under that earlier claim
+  renews it at its next heartbeat and issues again. Either way two live
+  holders share a machine ID: invariant S is broken, and H with it. The
+  holder finds out at its first heartbeat after the loss, when the fencing
+  check fails: 20 s after its claim if it had not heartbeated yet, otherwise
+  at most `heartbeat_interval` after its last acknowledged heartbeat. If it
+  cannot reach the database it stops at its self-poison deadline instead.
+- **A lost heartbeat.** The row keeps an earlier deadline than the one the
+  holder counts from. After a lost *first* heartbeat the row is claimable 60 s
+  after the claim (the bootloop grace) while the holder counts on the full
+  TTL, so a claimer can overlap it until its next heartbeat, 10 min later.
+  After one lost later heartbeat the row normally still has about 20 min (the
+  TTL less one `heartbeat_interval`), and the next heartbeat to land repairs
+  it; the two overlap only if every heartbeat until then fails, and then for
+  at most the 5 min by which the holder's own deadline outlasts the row's. If
+  the loss drops several heartbeats, the row keeps the deadline of the last
+  one that survived, which may already have passed, and a claimer can overlap
+  the holder until its next heartbeat.
+- **A lost release** does no harm by itself: the row stays held to its
+  deadline, as when a release never lands (§4.4). A claim made after that
+  release is lost along with it, which is the first case. But if the
+  heartbeats before the release are lost too, the row may be claimable at
+  once with no floor to keep the next holder above the releaser's windows,
+  which breaks H without two holders ever being live together.
+
+Nothing in the design catches this in time, because self-poison, fencing and
+the handoff floor all take the row at its word. (Reproduced against Postgres
+17 with an asynchronous streaming standby and default settings: the standby
+stopped receiving WAL, a holder claimed machine ID 0 on the primary, the
+primary was killed and the standby promoted. A second process then claimed
+machine ID 0 from the new primary, neither holder was poisoned, and five of
+five IDs repeated.)
+
+**What meets the assumption.**
+
+- A single Postgres node with its default durability settings (`fsync = on`,
+  `synchronous_commit = on`), on storage that honors flushes: crash recovery
+  keeps every acknowledged commit.
+- A failover only to a node that has every acknowledged commit. Synchronous
+  replication provides one when `synchronous_standby_names` is set and
+  `synchronous_commit` is `on` or `remote_apply` for the sessions the lease
+  uses: a standby whose confirmation the commits waited for (with `FIRST`, a
+  current synchronous standby; with `ANY`, the most advanced of the quorum).
+  A standby outside that set does not qualify, nor does any standby once
+  replication has fallen back to asynchronous. A single writer on storage
+  that is itself replicated synchronously also qualifies.
+
+**What does not.**
+
+- Promoting an **asynchronous** standby after the primary fails. The primary
+  acknowledges a commit without waiting for any standby, so the last commits
+  can be missing however small the replication lag. (A planned switchover
+  that shuts the primary down cleanly and lets the standby catch up loses
+  nothing.)
+- `synchronous_commit = off` for the sessions the lease uses, which
+  acknowledges a commit before it is durable; or `local` under synchronous
+  replication, which acknowledges it without waiting for a standby.
+  `remote_write` holds unless the standby's operating system crashes too.
+- Restoring the database from a backup, or rewinding it to an earlier point in
+  time, while holders are running.
+
+**After a loss.** If a failover or a restore may have dropped commits, stop
+every process that uses the table, and start none (autoscaled replicas
+included) until 30 min, the `reclaim_ttl`, after the last one stopped. IDs
+issued between the loss and the stop may already repeat; the wait is what
+keeps later ones from doing so. Stopping discards what each holder believed.
+The wait is needed because a lost claim or a lost floor leaves nothing but
+time to keep a new holder above the old ones: a holder's IDs can lie in
+windows up to its self-poison deadline, at most `self_poison_after` plus
+`max_clock_skew` past its last heartbeat (§6.6), and the database-derived
+seed of a claim made 30 min after the stop is above that (§6.5).
+
+If no holder's clock ran more than `max_clock_skew` ahead of the database in
+the 25 min before it stopped, its IDs end at the stop rather than at its
+deadline, and 15 s is enough: the gap of invariant 4 (§6.4), `2 ×
+max_clock_skew` plus one window (about 11 s), then separates them. Either
+figure assumes the new primary's clock agrees with the old one's, as NTP on
+both provides (§6.3), since the new primary's clock becomes the shared
+reference.
+
 ---
 
 ## 7. Failure analysis
@@ -861,7 +962,8 @@ Parking is the holder declaring its own deadline, the same principle as §3.1.
 | **Network partition to DB** | Heartbeats fail; deadline not pushed; worker self-poisons at `self_poison_after`, before the row is stealable at `reclaim_ttl`. On reconnect it re-claims. |
 | **Transient DB blip** (< heartbeat slack) | Deadline still in the future; worker keeps generating; next heartbeat repushes. No poison, no special-casing. |
 | **Crash before first heartbeat** | `reclaimable_after` = claim + bootloop grace → the machine ID is freed in ~60 s. |
-| **Primary failover** | Lease row replicated; heartbeats resume against the new primary through the pool. No dedicated connection to lose. |
+| **Primary failover**, no acknowledged commit lost | Lease row replicated; heartbeats resume against the new primary through the pool. No dedicated connection to lose. |
+| **Failover or restore that loses acknowledged commits** (asynchronous standby promoted, `synchronous_commit = off`, backup restored) | Outside what the design defends (§6.7). A holder whose claim or heartbeat was lost can share its machine ID with a new claimer until its next heartbeat or its self-poison deadline, and duplicate IDs are possible. Stop every process that uses the table and start none for 30 min (15 s if no holder's clock ran ahead; §6.7). |
 | **Lease stolen while holder alive** | Holder's next heartbeat sees fencing mismatch (0 rows) → poisons and re-claims. Between steal and detection it is *not* generating, because it already self-poisoned at `self_poison_after` (which precedes the steal). |
 | **DB clock forward jump** | A jump past the deadlines frees live leases early. A jump of more than `max_clock_skew` also fails every correctly synchronized claimer's skew check, so a thief cannot issue under a stolen row, and holders poison at their next heartbeat: the fleet stops issuing rather than colliding (§6.6). A smaller jump is absorbed by the deadline margins (§6.4). NTP on the DB node is still assumed (§6.3). |
 | **All machine IDs held** | Claim returns 0 rows → `NoMachineIdAvailable`. |
@@ -1013,8 +1115,9 @@ explicit, loudly-named opt-in.
 The lease *protocol* above — holder-declared `reclaimable_after`, a fencing
 token, client self-poison, lowest-free claim, the monotonic handoff floor, and a
 skew check against the backend's clock — is backend-agnostic. A backend
-needs a clock every holder can read to serve as the shared reference (§6.6). This
-document is its portable spec; a Redis, DynamoDB, or MySQL backend would
+needs a clock every holder can read to serve as the shared reference (§6.6),
+and must not lose a write it has acknowledged (§6.7). This document is its
+portable spec; a Redis, DynamoDB, or MySQL backend would
 implement the same protocol with very different mechanics (Redis: `SET NX PX` +
 Lua; Dynamo: conditional writes; MySQL: `SKIP LOCKED` but no `UPDATE …
 RETURNING`).
