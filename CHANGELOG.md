@@ -18,6 +18,10 @@ Notable changes to the `snowdrop-id`, `snowdrop-id-cli`, and
 - A machine ID released and re-claimed within one 1024 ms window could repeat
   the previous holder's IDs; a release now hands the next holder a floor to
   wait out ([#13](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/13)).
+- A lease dropped while re-claiming after a lost lease could leave the new
+  machine ID held for 60 s; its background task now finishes the claim and
+  releases it. A lease dropped outside a Tokio runtime is released too
+  ([#17](https://github.com/arcanyx-pub/snowdrop-id-rs/pull/17)).
 
 ### Added
 
