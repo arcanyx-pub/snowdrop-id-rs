@@ -119,7 +119,7 @@ async fn set_floor(pool: &PgPool, schema: &str, machine_id: i16, floor: i64) {
     .unwrap();
 }
 
-/// Polls until the detached release from a dropped lease has landed.
+/// Polls until the release from a dropped lease has landed.
 async fn wait_released(pool: &PgPool, schema: &str, machine_id: i16) -> Row {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1127,6 +1127,156 @@ async fn a_heartbeat_that_does_not_commit_records_nothing() {
         renewed >= claimed.reclaimable_after_ms.unwrap() + 25 * 60_000,
         "the retry did not renew the row to the full TTL"
     );
+}
+
+/// Polls until a backend waits on an ungranted advisory lock on `key`.
+async fn wait_for_advisory_waiter(pool: &PgPool, key: i64) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+             AND NOT granted AND classid = 0 AND objid::bigint = $1 AND objsubid = 1)",
+        )
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        assert!(Instant::now() < deadline, "nothing ever waited on the lock");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A lease dropped while a re-claim's `COMMIT` is in flight still releases
+/// the row that `COMMIT` claims.
+#[tokio::test]
+async fn drop_during_reclaim_commit_releases_the_new_claim() {
+    // Advisory-lock key, unique to this test: claims of this test's table
+    // wait on it inside their `COMMIT`.
+    const KEY: i64 = 581_400_217;
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_drop_reclaim";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    let table = qualified(schema);
+
+    let lease = lease(&pool, schema).await;
+    assert_eq!(lease.machine_id().get(), 0);
+
+    // Simulate a steal of machine ID 0 by a live thief, leaving 1 free for
+    // the re-claim.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET claimed_at = NOW() + INTERVAL '1 second', \
+         reclaimable_after = NOW() + INTERVAL '1 hour' WHERE machine_id = 0"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let thief = row(&pool, schema, 0).await;
+
+    // A deferred trigger makes every claim take the advisory lock at
+    // `COMMIT`, and this connection holds it.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION \"{schema}\".wait_on_claim() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.claimed_at IS NOT NULL \
+                AND NEW.claimed_at IS DISTINCT FROM OLD.claimed_at THEN \
+                 PERFORM pg_advisory_xact_lock({KEY}); \
+             END IF; \
+             RETURN NULL; \
+         END $$; \
+         CREATE CONSTRAINT TRIGGER wait_on_claim AFTER UPDATE ON {table} \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+         EXECUTE FUNCTION \"{schema}\".wait_on_claim();"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(KEY)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    // The first heartbeat (20 s after the claim) finds the steal and
+    // re-claims machine ID 1; its `COMMIT` waits on the lock.
+    wait_for_advisory_waiter(&pool, KEY).await;
+    drop(lease);
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(KEY)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    // A floor on row 1 shows it was claimed and then released: the table
+    // was seeded with none.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = row(&pool, schema, 1).await;
+        if !row.claimed && row.floor.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the re-claimed machine ID was never released: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        row(&pool, schema, 0).await,
+        thief,
+        "the thief's row is untouched"
+    );
+}
+
+/// A lease dropped while a heartbeat is in flight does not wait for it: the
+/// row is released while the heartbeat is still running.
+#[tokio::test]
+async fn drop_does_not_wait_for_a_heartbeat_in_flight() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_drop_heartbeat";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    let slow = clock_pool(schema).await;
+
+    let lease = lease(&slow, schema).await;
+    assert_eq!(lease.machine_id().get(), 0);
+
+    // Each clock read takes 8 s, and the first heartbeat (20 s after the
+    // claim) reads the clock before it updates the row.
+    set_clock(&pool, schema, 0, 8.0).await;
+    let heartbeat = format!("UPDATE {} SET reclaimable_after%", qualified(schema));
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let running: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE state = 'active' AND query LIKE $1)",
+        )
+        .bind(&heartbeat)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if running {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the heartbeat never ran");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let dropped = Instant::now();
+    drop(lease);
+    let released = wait_released(&pool, schema, 0).await;
+    assert!(
+        dropped.elapsed() < Duration::from_secs(4),
+        "the release waited {:?} for the heartbeat",
+        dropped.elapsed()
+    );
+    assert!(released.floor.is_some());
+    assert_eq!(released.reclaimable_after_ms, None);
 }
 
 // --- Clock-skew guard -------------------------------------------------------

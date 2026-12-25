@@ -41,12 +41,16 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use const_format::formatcp;
 use sqlx::PgPool;
+use tokio::sync::oneshot;
 
 use snowdrop_id::{Epoch, Id, IdGenerator, MachineId, TryGenerateError};
 
@@ -720,17 +724,56 @@ fn first_heartbeat_after(t0: Anchor) -> Duration {
     FIRST_HEARTBEAT_DELAY.saturating_sub(t0.mono.elapsed())
 }
 
+/// Runs `work` unless the lease is dropped first: `None` if it was, with
+/// `work` abandoned where it stood. Once this returns `None`, `dropped` is
+/// complete and must not be polled again.
+async fn unless_dropped<F: Future>(
+    work: F,
+    dropped: &mut oneshot::Receiver<()>,
+) -> Option<F::Output> {
+    let mut work = pin!(work);
+    poll_fn(|cx| {
+        if Pin::new(&mut *dropped).poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 /// The background lease task: heartbeats on a schedule, self-heals a lost lease
 /// by re-claiming, and lets transient errors fall through to age-based poison.
 /// The first heartbeat comes after `first`.
-async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>, first: Duration) {
+///
+/// It releases too (docs §4.4). `dropped` resolves when the lease is dropped.
+/// The task then stops waiting, and abandons a heartbeat in flight: a
+/// heartbeat is fenced and writes only a deadline, which the release clears.
+/// A claim in flight runs to completion and is published first, because a
+/// claim that committed unpublished would stay held to its deadline. The task
+/// then releases whatever claim is current, once, and exits.
+async fn run_lease_task(
+    pool: PgPool,
+    table: String,
+    shared: Arc<LeaseShared>,
+    first: Duration,
+    mut dropped: oneshot::Receiver<()>,
+) {
     let heartbeat = heartbeat_sql(&table);
     let claim_sql = claim_sql(&table);
     let mut next = first;
     loop {
-        tokio::time::sleep(next).await;
+        if unless_dropped(tokio::time::sleep(next), &mut dropped)
+            .await
+            .is_none()
+        {
+            break;
+        }
         let claim = shared.current();
-        next = match heartbeat_once(&pool, &heartbeat, &claim).await {
+        let beat = heartbeat_once(&pool, &heartbeat, &claim);
+        let Some(beat) = unless_dropped(beat, &mut dropped).await else {
+            break;
+        };
+        next = match beat {
             Ok(Some((t0, Sample::Verified))) => {
                 claim.record_expiry(t0, SELF_POISON_AFTER);
                 shared.set_skew(None);
@@ -749,21 +792,43 @@ async fn run_lease_task(pool: PgPool, table: String, shared: Arc<LeaseShared>, f
             Ok(None) => {
                 // The lease was stolen (fencing token rotated).
                 claim.lost.store(true, Ordering::Release);
-                let t0 = reacquire(&pool, &claim_sql, &shared).await;
-                // A fresh claim is only valid for the bootloop grace (and an
-                // unverified one not at all), so heartbeat again promptly.
-                first_heartbeat_after(t0)
+                match reacquire(&pool, &claim_sql, &shared, &mut dropped).await {
+                    // A fresh claim is only valid for the bootloop grace (and
+                    // an unverified one not at all), so heartbeat again
+                    // promptly.
+                    Some(t0) => first_heartbeat_after(t0),
+                    None => break,
+                }
             }
         };
     }
+    // The lease is dropped, so no `confirm` can raise the floor any further:
+    // it is final. A claim that issued nothing carries its seed, which
+    // `GREATEST` cannot use to lower the stored floor.
+    let claim = shared.current();
+    let _ = release_once(
+        &pool,
+        &release_sql(&table),
+        claim.machine_id,
+        claim.fencing,
+        Some(claim.floor()),
+    )
+    .await;
 }
 
 /// Re-claims any free machine ID after a lost lease, retrying until one is
-/// free, and publishes it as the lease's current claim. A claim whose clock
-/// sample is not verified is kept but poisoned with `ClockSkew`, and records no
-/// deadline, so it issues nothing until a heartbeat verifies the clock (docs
-/// §6.6). Returns the claim's `t0`.
-async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared) -> Anchor {
+/// free or the lease is dropped, and publishes it as the lease's current
+/// claim. A claim whose clock sample is not verified is kept but poisoned with
+/// `ClockSkew`, and records no deadline, so it issues nothing until a
+/// heartbeat verifies the clock (docs §6.6). Returns the claim's `t0`, or
+/// `None` if the lease is dropped during a retry delay. An attempt in flight
+/// is never abandoned.
+async fn reacquire(
+    pool: &PgPool,
+    claim_sql: &str,
+    shared: &LeaseShared,
+    dropped: &mut oneshot::Receiver<()>,
+) -> Option<Anchor> {
     loop {
         match claim_once(pool, claim_sql).await {
             Ok(ClaimOutcome::Got(claimed)) => {
@@ -786,11 +851,12 @@ async fn reacquire(pool: &PgPool, claim_sql: &str, shared: &LeaseShared) -> Anch
                         shared.publish(claim);
                     }
                 }
-                return claimed.t0;
+                return Some(claimed.t0);
             }
             // Not seeded, exhausted, or a transient error: stay poisoned, retry.
             Ok(ClaimOutcome::NotSeeded) | Ok(ClaimOutcome::Exhausted) | Err(_) => {
-                tokio::time::sleep(RECLAIM_RETRY_BACKOFF).await
+                let delay = tokio::time::sleep(RECLAIM_RETRY_BACKOFF);
+                unless_dropped(delay, dropped).await?;
             }
         }
     }
@@ -825,9 +891,14 @@ async fn verify_claim_sample(pool: &PgPool, first: Sample) -> Result<(), PgLease
 /// A leased machine ID, kept alive by a background heartbeat task.
 ///
 /// The lease is a guard: hold it for as long as any generator uses its machine
-/// ID. Dropping it aborts the heartbeat task and best-effort releases the row,
-/// handing the next holder the end of the highest window it confirmed as a
-/// floor.
+/// ID. Dropping it signals the background task, which abandons a heartbeat in
+/// flight, lets a claim in flight finish, and then best-effort releases the
+/// current claim's row, handing the next holder a floor: the end of the
+/// highest window the claim confirmed, or the claim's seed if it confirmed
+/// none. The lease may be dropped anywhere, inside a Tokio runtime or not; the
+/// release runs on the runtime that built the lease, the next time that
+/// runtime runs its tasks, and if the runtime stops first, the row's deadline
+/// frees it instead.
 ///
 /// After a lost lease the background task may re-acquire a different machine
 /// ID, as a new *claim*. [`PgIdGenerator`] follows claims for you. To issue
@@ -856,9 +927,10 @@ async fn verify_claim_sample(pool: &PgPool, first: Sample) -> Result<(), PgLease
 /// [`claim_number`](Self::claim_number) changes.
 pub struct PgMachineIdLease {
     shared: Arc<LeaseShared>,
-    pool: PgPool,
     table: String,
-    task: tokio::task::JoinHandle<()>,
+    /// Never sent on. Dropping it, with the lease, resolves the background
+    /// task's receiver, and the task then releases the lease (docs §4.4).
+    _release_on_drop: oneshot::Sender<()>,
 }
 
 impl PgMachineIdLease {
@@ -962,33 +1034,6 @@ impl PgMachineIdLease {
     pub fn seeding_sql_with_schema(schema: &str) -> Result<String, PgLeaseError> {
         validate_schema_name(schema)?;
         Ok(seeding_ddl(schema))
-    }
-}
-
-impl Drop for PgMachineIdLease {
-    fn drop(&mut self) {
-        self.task.abort();
-        // Best-effort fenced release so the machine ID is normally reusable at
-        // once, carrying the highest confirmed window as the next holder's
-        // floor (a floor far ahead of the database clock parks the row until
-        // that clock reaches it; docs §4.4). If it never lands, the row's
-        // deadline frees it, and the deadline gap separates the next holder
-        // instead.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let pool = self.pool.clone();
-            let sql = release_sql(&self.table);
-            let claim = self.shared.current();
-            handle.spawn(async move {
-                let _ = release_once(
-                    &pool,
-                    &sql,
-                    claim.machine_id,
-                    claim.fencing,
-                    Some(claim.floor()),
-                )
-                .await;
-            });
-        }
     }
 }
 
@@ -1122,9 +1167,10 @@ impl PgMachineIdLeaseBuilder {
         };
 
         if let Err(e) = verify_claim_sample(&self.pool, claimed.sample).await {
-            // This is the claim's only release: no lease exists to release it
-            // again on drop (docs §4.4). It issued nothing, so it carries no
-            // floor and leaves its predecessor's intact.
+            // This is the claim's only release: no lease, and so no
+            // background task, exists yet to release it again (docs §4.4). It
+            // issued nothing, so it carries no floor and leaves its
+            // predecessor's intact.
             let _ = release_once(
                 &self.pool,
                 &release_sql(&table),
@@ -1150,17 +1196,18 @@ impl PgMachineIdLeaseBuilder {
             base,
         });
 
-        let task = tokio::spawn(run_lease_task(
-            self.pool.clone(),
+        let (release_on_drop, dropped) = oneshot::channel();
+        tokio::spawn(run_lease_task(
+            self.pool,
             table.clone(),
             Arc::clone(&shared),
             first_heartbeat_after(claimed.t0),
+            dropped,
         ));
         Ok(PgMachineIdLease {
             shared,
-            pool: self.pool,
             table,
-            task,
+            _release_on_drop: release_on_drop,
         })
     }
 }
@@ -1943,16 +1990,13 @@ mod tests {
 
     // --- PgIdGenerator -----------------------------------------------------------
 
-    /// A `PgIdGenerator` over `shared` that needs no database: its pool never
-    /// connects, and its lease task does nothing.
+    /// A `PgIdGenerator` over `shared` with no background task, so it needs no
+    /// database.
     fn generator_over(shared: Arc<LeaseShared>) -> PgIdGenerator {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
         let lease = PgMachineIdLease {
             shared,
-            pool,
             table: qualified(DEFAULT_SCHEMA),
-            task: tokio::spawn(async {}),
+            _release_on_drop: oneshot::channel().0,
         };
         let claim = RwLock::new(lease.claim());
         PgIdGenerator { lease, claim }
@@ -1963,11 +2007,8 @@ mod tests {
     /// and succeeds. After each claim the publisher waits for a call to
     /// complete, so no call sees more than one claim change, and every call
     /// succeeds.
-    ///
-    /// The runtime is single-threaded and the test body never yields, so the
-    /// release the lease schedules on drop never runs and nothing connects.
-    #[tokio::test]
-    async fn pg_id_generator_retries_when_the_claim_changes_mid_call() {
+    #[test]
+    fn pg_id_generator_retries_when_the_claim_changes_mid_call() {
         use std::collections::HashSet;
         use std::sync::atomic::fence;
 

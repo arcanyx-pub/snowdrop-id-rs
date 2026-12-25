@@ -366,8 +366,19 @@ check (§6.6) on `db_now_ms` decides what the worker records:
 ### 4.4 Release (best-effort, on drop)
 
 `Drop` cannot `await`, and blocking the runtime in `Drop` is worse than the
-problem it solves, so release is **fire-and-forget**: spawn a detached task
-that runs the fenced release and let it race the runtime shutdown.
+problem it solves, so dropping the lease only signals its background task,
+which releases as well as heartbeating and re-claiming. On the signal the task
+stops waiting (before a heartbeat, or between re-claim attempts) and abandons
+a heartbeat in flight: a heartbeat is fenced and writes only a deadline, which
+the release clears, so the release need not wait for a slow one. A claim in
+flight runs to completion instead, and the claim it commits becomes the
+current claim, because a claim that committed unpublished would stay held to
+its deadline. The task starts no claim once it has seen the signal. It then
+runs the fenced release below for whatever claim is current, once, and exits.
+Release is **fire-and-forget**: nothing waits for it, and it races the runtime
+shutdown. The lease may be dropped outside a runtime context; the release runs
+on the runtime that built the lease, the next time that runtime runs its
+tasks.
 
 Release is never a correctness *requirement*: if it does not land, the row
 stays held until its deadline, and the deadline gap preserves invariant H just
@@ -405,10 +416,11 @@ WHERE machine_id = $1
   clock reaches the floor, so no successor inherits a long wait.
 
 Fencing matters here too: a zombie must not release a row another worker now
-holds. And **each claim is released at most once**: by the lease's `Drop`, or,
-for a claim `build()` rejects on skew, by `build()` itself before any lease
-exists. A second release of the same claim could land after a fresh re-claim
-that happened to get the same token (§5) and free a live holder's row.
+holds. And **each claim is released at most once**: by the background task
+after the lease is dropped, or, for a claim `build()` rejects on skew, by
+`build()` itself before any lease exists. A second release of the same claim
+could land after a fresh re-claim that happened to get the same token (§5) and
+free a live holder's row.
 
 ---
 
@@ -437,11 +449,13 @@ to_char(claimed_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSMS')::bigint
   milliseconds; `claimed_at` comes from `clock_timestamp()` (§4.2), so it
   follows the release on the database clock, but two claims could in principle
   still share a millisecond and so a token. That is harmless because the
-  releaser is finished with its token: it aborted its heartbeat task before
-  releasing, and each claim is released at most once (§4.4). Nothing therefore
-  keys on the token *locally* — claim changes are tracked by a local claim
-  number (§6.5). A worker's own heartbeats never touch `claimed_at`, so its
-  token is stable for the lease's life.
+  releaser is finished with its token: the release is the background task's
+  last statement (or `build()`'s, for a claim it rejects), a heartbeat it
+  abandoned in flight carries a token at least 20 s old, which no fresh claim
+  can share, and each claim is released at most once (§4.4). Nothing therefore keys on the token
+  *locally* — claim changes are tracked by a local claim number (§6.5). A
+  worker's own heartbeats never touch `claimed_at`, so its token is stable for
+  the lease's life.
 - Fencing tokens are **never compared across workers** — a worker only ever
   checks its own token against its own row — so even a future change to this
   format cannot break a mixed-version fleet.
@@ -510,6 +524,7 @@ than exposing it: `self_poison_after = reclaim_ttl − poison_margin`.
 | bootloop grace          | 60 s    | written at claim                 |
 | bootloop self-poison    | 45 s    | worker-local (fresh claim)       |
 | heartbeat retry backoff | 30 s    | worker-local (timer)             |
+| re-claim retry backoff  | 1 s     | worker-local (timer)             |
 | `max_clock_skew`        | 5 s     | worker-local check; bound into release (§6.6) |
 
 **All of these are fixed constants** — no timing knobs are exposed. The
@@ -762,7 +777,7 @@ earlier, never later.
 
 | Sample | Verified | Skewed | Inconclusive |
 |---|---|---|---|
-| Claim in `build()` | After `COMMIT` succeeds, record the local expiry (bootloop self-poison, anchored at the claim's `t0`) and proceed. | Release the row at once — awaited, and the claim's only release, since no lease object exists yet to release it again on `Drop` — writing no floor (§4.4); return `PgLeaseError::ClockSkew`. Failing fast surfaces the fault at deploy time. | Re-sample with a bracketed `SELECT clock_timestamp()`, up to 3 times; if never verified, treat as skewed. A re-sample only verifies the clock: the expiry is still anchored at the *claim's* `t0` and the seed still uses the claim's `db_now_ms`, because invariant 4 measures from the claim's write. |
+| Claim in `build()` | After `COMMIT` succeeds, record the local expiry (bootloop self-poison, anchored at the claim's `t0`) and proceed. | Release the row at once — awaited, and the claim's only release, since no lease, and so no background task, exists yet to release it again — writing no floor (§4.4); return `PgLeaseError::ClockSkew`. Failing fast surfaces the fault at deploy time. | Re-sample with a bracketed `SELECT clock_timestamp()`, up to 3 times; if never verified, treat as skewed. A re-sample only verifies the clock: the expiry is still anchored at the *claim's* `t0` and the seed still uses the claim's `db_now_ms`, because invariant 4 measures from the claim's write. |
 | Background re-claim after a lost lease | After `COMMIT` succeeds, record the local expiry (bootloop self-poison, anchored at the claim's `t0`); clear the poison. | Keep the row; poison generation with `PgGenerateError::ClockSkew`; the first heartbeat (20 s) re-checks. | As skewed: a fresh claim must be verified before it issues. |
 | Heartbeat | After `COMMIT` succeeds, record the new local expiry (anchored at `t0`); clear any skew poison. | Keep the row (the database renewed it) but record **no** local expiry; poison generation with `PgGenerateError::ClockSkew`; re-check after the 30 s backoff. | Treat like a transient heartbeat error: record no local expiry, leave the skew state as it was, re-check after the 30 s backoff. |
 
@@ -868,6 +883,7 @@ Parking is the holder declaring its own deadline, the same principle as §3.1.
 | **DB clock forward jump** | A jump past the deadlines frees live leases early. A jump of more than `max_clock_skew` also fails every correctly synchronized claimer's skew check, so a thief cannot issue under a stolen row, and holders poison at their next heartbeat: the fleet stops issuing rather than colliding (§6.6). A smaller jump is absorbed by the deadline margins (§6.4). NTP on the DB node is still assumed (§6.3). |
 | **All machine IDs held** | Claim returns 0 rows → `NoMachineIdAvailable`. |
 | **Graceful release, successor claims within the same window** | The successor inherits the floor and its generator waits for the next window before its first ID (§6.5). No collision. |
+| **Lease dropped while a heartbeat or claim is in flight** | A heartbeat is abandoned and the release goes out at once; the heartbeat is fenced, so it cannot undo the release if it lands later. A claim runs to completion and becomes current, and the background task releases that claim, which issued nothing, with its seed as the floor (§4.4). If the release lands, the row is not left held to its deadline; if it does not, see the next row. |
 | **Release does not land** (runtime shuts down first) | The row is held to its deadline; the deadline gap separates the successor (§6.3). No collision. |
 | **Claim-and-release without issuing** | The release carries at most the seed's floor; `GREATEST` never lowers the predecessor's (§4.4). No collision. |
 | **Host clock more than 5 s off at boot** | `build()` fails with `PgLeaseError::ClockSkew` and releases the row, floor intact (§6.6). |
@@ -930,8 +946,8 @@ let generator = PgIdGenerator::builder(pool)          // caller-provided PgPool
 let id = generator.generate()?;      // self-poisons if the lease is not provably fresh
 generator.machine_id();              // current leased machine ID (may change after a steal + re-claim)
 generator.is_poisoned();             // observability
-// Drop → best-effort fenced release, carrying the highest confirmed window as
-//        the handoff floor
+// Dropping it → the background task's best-effort fenced release, carrying
+//                the highest confirmed window as the handoff floor
 ```
 
 A bare lease, for callers that issue IDs from its claims themselves (§6.5):
@@ -944,7 +960,7 @@ let lease = PgMachineIdLease::builder(pool).build().await?;
 let claim = lease.claim();                           // LeaseClaim: a handle to the current claim
 let id = lease.confirm(&claim, claim.generator().generate()?)?;   // Err: discard and retry
 
-drop(lease);   // releases with the highest confirmed window as the floor
+drop(lease);   // its background task releases, with the highest confirmed window as the floor
 ```
 
 `PgMachineIdLeaseBuilder::epoch(Epoch)` sets the ID space's epoch (default
