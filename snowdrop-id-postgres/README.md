@@ -14,8 +14,9 @@ ID is released on drop (or reclaimed after its deadline if the process dies).
 
 Every operation is a single pooled statement with no session state, so it works
 through an ordinary `PgPool` under any PgBouncer pooling mode and survives a
-primary failover. A generator refuses to issue IDs while it cannot prove its
-lease is still held, so no two live workers ever share a machine ID.
+primary failover that loses no acknowledged commit (see
+[Durability](#durability)). A generator refuses to issue IDs while it cannot
+prove its lease is still held, so no two live workers ever share a machine ID.
 
 ```rust
 use snowdrop_id_postgres::{PgIdGenerator, PgMachineIdLease};
@@ -77,7 +78,28 @@ issued in its last windows.
   using it: `let claim = lease.claim();`, then
   `lease.confirm(&claim, claim.generator().generate()?)?`. Every handle to a
   claim shares its one generator, so this is safe per request and across
-  threads; take the claim again whenever `lease.claim_number()` changes.
+  threads; take the claim again whenever `lease.claim_number()` changes, and
+  skip generation while `lease.is_poisoned()`.
+
+## Durability
+
+The lease table is the only record of who holds which machine ID, so the
+database must not lose a commit it has acknowledged:
+
+- **Fine:** a single Postgres node with default settings; failover to a
+  standby that has every acknowledged commit (a synchronous standby), or onto
+  synchronously replicated storage.
+- **Not fine:** promoting an asynchronous standby after the primary fails;
+  `synchronous_commit = off` (or `local` under synchronous replication) for
+  the lease's sessions; restoring from a backup while workers run. Each can
+  drop a recent claim or heartbeat, after which two live workers can hold the
+  same machine ID and issue duplicate IDs.
+
+If commits may have been lost, stop every process that uses the table and
+start none for 30 minutes. 15 seconds is enough if no worker's clock ran
+ahead of the database. The
+[design doc](https://github.com/arcanyx-pub/snowdrop-id-rs/blob/main/docs/pg-machine-id-leasing.md)
+(§6.7) has the reasoning.
 
 See
 [`docs/pg-machine-id-leasing.md`](https://github.com/arcanyx-pub/snowdrop-id-rs/blob/main/docs/pg-machine-id-leasing.md)

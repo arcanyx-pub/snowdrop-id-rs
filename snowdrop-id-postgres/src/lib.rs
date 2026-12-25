@@ -6,7 +6,8 @@
 //! free machine ID, then a background task heartbeats to keep the lease alive.
 //! Every operation is a single autocommit statement with no session state, so —
 //! unlike session advisory locks — it works through a connection pool and under
-//! any pgBouncer pooling mode, and survives a primary failover.
+//! any pgBouncer pooling mode, and survives a primary failover that loses no
+//! acknowledged commit.
 //!
 //! Provisioning fits three workflows: `auto_provision(true)` creates, seeds and
 //! upgrades the table on boot (needs DDL rights); or run
@@ -34,6 +35,13 @@
 //!   fails [`build`](PgMachineIdLeaseBuilder::build) with
 //!   [`PgLeaseError::ClockSkew`], or stops generation with
 //!   [`PgGenerateError::ClockSkew`] until the clocks agree again.
+//! - **The database must keep every commit it acknowledges.** A worker acts on
+//!   a claim or heartbeat once its `COMMIT` returns. Promoting an asynchronous
+//!   standby after the primary fails, `synchronous_commit = off`, or restoring
+//!   from a backup can drop that commit, after which two live workers can hold
+//!   one machine ID and issue duplicate IDs. Fail over only to a node that has
+//!   every acknowledged commit (a synchronous standby, or synchronously
+//!   replicated storage); see the design doc, §6.7.
 //!
 //! [`claimed_at`]: https://www.postgresql.org/docs/current/functions-datetime.html
 
@@ -854,6 +862,12 @@ async fn verify_claim_sample(pool: &PgPool, first: Sample) -> Result<(), PgLease
 /// any number of threads can take the claim this way. On a hot path, keep the
 /// [`LeaseClaim`] and take it again only when
 /// [`claim_number`](Self::claim_number) changes.
+///
+/// Skip generation while [`is_poisoned`](Self::is_poisoned) is `true`. An ID
+/// stamped then cannot be confirmed, and if the host clock had jumped forward
+/// past the lease's deadline, the stamp leaves the claim's generator in that
+/// future window: once the clock is corrected, every ID from the claim fails
+/// confirmation until the claim's deadline reaches the end of that window.
 pub struct PgMachineIdLease {
     shared: Arc<LeaseShared>,
     pool: PgPool,
