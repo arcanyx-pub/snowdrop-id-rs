@@ -135,6 +135,36 @@ async fn wait_released(pool: &PgPool, schema: &str, machine_id: i16) -> Row {
     }
 }
 
+/// Polls until machine ID `machine_id`'s `reclaimable_after` differs from
+/// `before` (Unix ms), as a committed heartbeat leaves it, and returns the new
+/// value.
+async fn wait_renewed(
+    pool: &PgPool,
+    schema: &str,
+    machine_id: i16,
+    before: i64,
+    within: Duration,
+) -> i64 {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(after) = row(pool, schema, machine_id).await.reclaimable_after_ms
+            && after != before
+        {
+            return after;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "machine ID {machine_id}'s row was never renewed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The earliest a fresh claim's lease reports itself poisoned, measured from
+/// just before `build()`. The 45 s bootloop deadline counts from the claim's
+/// `t0` in whole milliseconds, so it can pass a millisecond before 45 s.
+const BOOTLOOP_POISON_EARLIEST: Duration = Duration::from_millis(44_990);
+
 /// The last Unix millisecond of `id`'s timestamp window.
 fn window_end(id: Id) -> i64 {
     (id.window_start_ms(Epoch::DEFAULT) + 1023) as i64
@@ -199,6 +229,55 @@ async fn clock_pool(schema: &str) -> PgPool {
     let options: PgConnectOptions = url.parse().unwrap();
     let options = options.options([("search_path", format!("\"{schema}\",pg_catalog"))]);
     PgPoolOptions::new().connect_with(options).await.unwrap()
+}
+
+// --- A lease table whose commits fail. ---------------------------------------
+//
+// A deferred constraint trigger runs at `COMMIT`, so an `UPDATE` of the lease
+// table succeeds and returns its rows, and then the transaction's `COMMIT`
+// fails and rolls it back.
+
+/// Makes every transaction that updates `schema`'s lease table fail at
+/// `COMMIT`, counting the refusals in a sequence, which no rollback undoes.
+async fn refuse_commits(pool: &PgPool, schema: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE \"{schema}\".refused_commits; \
+         CREATE FUNCTION \"{schema}\".refuse_commit() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             PERFORM pg_catalog.nextval('\"{schema}\".refused_commits'); \
+             RAISE EXCEPTION 'commit refused by the test trigger'; \
+         END $$; \
+         CREATE CONSTRAINT TRIGGER refuse_commit AFTER UPDATE ON {table} \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+         EXECUTE FUNCTION \"{schema}\".refuse_commit();",
+        table = qualified(schema)
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Lets transactions that update `schema`'s lease table commit again.
+async fn allow_commits(pool: &PgPool, schema: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER refuse_commit ON {}",
+        qualified(schema)
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// How many commits [`refuse_commits`] has refused in `schema`.
+async fn refused_commits(pool: &PgPool, schema: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END \
+         FROM \"{schema}\".refused_commits"
+    )))
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 // --- Leasing ----------------------------------------------------------------
@@ -937,6 +1016,119 @@ async fn same_machine_id_reclaim_follows_the_thief_floor() {
     );
 }
 
+/// A claim whose `COMMIT` fails was rolled back: `build()` reports the database
+/// error and leaves the row unclaimed, and once commits succeed the same row is
+/// claimed.
+#[tokio::test]
+async fn build_fails_when_the_claim_does_not_commit() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_claim_commit";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    let unclaimed = row(&pool, schema, 0).await;
+    refuse_commits(&pool, schema).await;
+
+    let result = PgMachineIdLease::builder(pool.clone())
+        .schema_name(schema)
+        .unwrap()
+        .build()
+        .await;
+    match result {
+        Err(PgLeaseError::Database(sqlx::Error::Database(e))) => assert!(
+            e.message().contains("commit refused"),
+            "expected the refused COMMIT's error, got {e}"
+        ),
+        other => panic!("expected the refused COMMIT's error, got {other:?}"),
+    }
+    assert_eq!(refused_commits(&pool, schema).await, 1);
+    assert_eq!(
+        row(&pool, schema, 0).await,
+        unclaimed,
+        "the claim rolled back"
+    );
+
+    allow_commits(&pool, schema).await;
+    let l = lease(&pool, schema).await;
+    assert_eq!(l.machine_id().get(), 0);
+    assert!(!l.is_poisoned());
+}
+
+/// A heartbeat whose `COMMIT` fails renewed nothing and records nothing: the
+/// lease poisons at its bootloop deadline, 45 s after the claim. The retry 30 s
+/// after the failed heartbeat renews the row, which is still the lease's (its
+/// deadline is 60 s after the claim), and generation resumes on the same claim.
+#[tokio::test]
+async fn a_heartbeat_that_does_not_commit_records_nothing() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_heartbeat_commit";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+
+    let started = Instant::now();
+    let generator = generator(&pool, schema).await;
+    let lease = generator.lease();
+    assert_eq!(lease.machine_id().get(), 0);
+    let first_claim = lease.claim_number();
+    let claimed = row(&pool, schema, 0).await;
+
+    // The first heartbeat (20 s after the claim) cannot commit.
+    refuse_commits(&pool, schema).await;
+    while refused_commits(&pool, schema).await == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "the first heartbeat never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        row(&pool, schema, 0).await,
+        claimed,
+        "the refused heartbeat renewed the row"
+    );
+
+    while !lease.is_poisoned() {
+        assert!(
+            started.elapsed() < Duration::from_secs(50),
+            "lease never poisoned"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let poisoned_at = started.elapsed();
+    assert!(
+        poisoned_at >= BOOTLOOP_POISON_EARLIEST && poisoned_at < Duration::from_secs(47),
+        "poisoned {poisoned_at:?} after the claim started"
+    );
+    assert_eq!(
+        generator.generate_async().await,
+        Err(PgGenerateError::MachineIdLeaseLost)
+    );
+    assert_eq!(
+        refused_commits(&pool, schema).await,
+        1,
+        "the retry came before the bootloop deadline"
+    );
+
+    // The retry (about 50 s after the claim) commits.
+    allow_commits(&pool, schema).await;
+    let id = loop {
+        if let Ok(id) = generator.generate_async().await {
+            break id;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(65),
+            "generation never recovered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(id.machine_id().get(), 0);
+    assert_eq!(lease.claim_number(), first_claim, "the row was re-claimed");
+    let renewed = row(&pool, schema, 0).await.reclaimable_after_ms.unwrap();
+    assert!(
+        renewed >= claimed.reclaimable_after_ms.unwrap() + 25 * 60_000,
+        "the retry did not renew the row to the full TTL"
+    );
+}
+
 // --- Clock-skew guard -------------------------------------------------------
 
 /// `build()` refuses a host whose clock disagrees with the database's, in
@@ -1095,6 +1287,128 @@ async fn heartbeat_skew_poisons_then_recovers() {
     assert!(!generator.is_poisoned());
 }
 
+/// A heartbeat whose round trip is too slow to judge renews the row but records
+/// nothing: generation is not skew-poisoned, the lease still poisons at its
+/// bootloop deadline, 45 s after the claim, and it recovers only at the retry
+/// 30 s after the slow heartbeat.
+#[tokio::test]
+async fn inconclusive_heartbeat_renews_the_row_but_records_nothing() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_skew_heartbeat_slow";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    let clocked = clock_pool(schema).await;
+
+    let started = Instant::now();
+    let generator = generator(&clocked, schema).await;
+    assert_eq!(generator.machine_id().get(), 0);
+    let claimed = row(&pool, schema, 0).await.reclaimable_after_ms.unwrap();
+
+    // Two 3 s clock reads: the first heartbeat (20 s after the claim) takes
+    // about 6 s, too slow to verify, and the clocks agree, so not skewed.
+    set_clock(&pool, schema, 0, 3.0).await;
+    let renewed = wait_renewed(&pool, schema, 0, claimed, Duration::from_secs(40)).await;
+    let slow_heartbeat_done = Instant::now();
+    assert!(
+        renewed - claimed >= 25 * 60_000,
+        "renewed {} s past the claim's deadline, not to the full TTL",
+        (renewed - claimed) / 1000
+    );
+
+    // The retry samples a fast clock again.
+    set_clock(&pool, schema, 0, 0.0).await;
+    // Give the lease task time to act on the slow sample.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "the slow heartbeat ended too close to the bootloop deadline"
+    );
+    generator
+        .generate_async()
+        .await
+        .expect("still inside the bootloop deadline and not skew-poisoned");
+
+    while !generator.is_poisoned() {
+        assert!(
+            started.elapsed() < Duration::from_secs(50),
+            "lease never poisoned"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let poisoned_at = started.elapsed();
+    assert!(
+        poisoned_at >= BOOTLOOP_POISON_EARLIEST && poisoned_at < Duration::from_secs(47),
+        "poisoned {poisoned_at:?} after the claim started"
+    );
+    assert_eq!(
+        generator.generate_async().await,
+        Err(PgGenerateError::MachineIdLeaseLost)
+    );
+
+    let id = loop {
+        if let Ok(id) = generator.generate_async().await {
+            break id;
+        }
+        assert!(
+            slow_heartbeat_done.elapsed() < Duration::from_secs(40),
+            "generation never recovered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let recovered_after = slow_heartbeat_done.elapsed();
+    assert!(
+        recovered_after >= Duration::from_secs(25),
+        "recovered {recovered_after:?} after the slow heartbeat; the retry comes after 30 s"
+    );
+    assert_eq!(id.machine_id().get(), 0);
+}
+
+/// A heartbeat whose round trip is too slow to judge leaves a skew poison as it
+/// was: generation still fails with the skewed sample's estimate.
+#[tokio::test]
+async fn inconclusive_heartbeat_leaves_the_skew_poison() {
+    let Some(pool) = pool().await else { return };
+    let schema = "snowdrop_test_skew_heartbeat_keep";
+    drop_schema(&pool, schema).await;
+    provision(&pool, schema).await;
+    install_clock(&pool, schema).await;
+    let clocked = clock_pool(schema).await;
+
+    let generator = generator(&clocked, schema).await;
+    assert_eq!(generator.machine_id().get(), 0);
+    generator.generate_async().await.unwrap();
+
+    // The first heartbeat (20 s after the claim) sees the database 60 s ahead.
+    set_clock(&pool, schema, 60_000, 0.0).await;
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let skewed = loop {
+        match generator.generate_async().await {
+            Err(e @ PgGenerateError::ClockSkew { offset_ms, .. }) => {
+                assert!((offset_ms + 60_000).abs() < 2_000, "offset {offset_ms}");
+                break e;
+            }
+            Ok(_) => {}
+            Err(e) => panic!("expected ClockSkew, got {e:?}"),
+        }
+        assert!(Instant::now() < deadline, "heartbeat never reported skew");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let renewed = row(&pool, schema, 0).await.reclaimable_after_ms.unwrap();
+
+    // The next heartbeat (30 s backoff) takes two 3 s clock reads, too slow to
+    // judge.
+    set_clock(&pool, schema, 0, 3.0).await;
+    wait_renewed(&pool, schema, 0, renewed, Duration::from_secs(45)).await;
+    // Give the lease task time to act on the slow sample.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        generator.generate_async().await,
+        Err(skewed),
+        "the slow heartbeat changed the skew poison"
+    );
+}
+
 /// A background re-claim whose clock sample is skewed keeps the row but issues
 /// nothing until a heartbeat verifies the clock.
 #[tokio::test]
@@ -1191,7 +1505,7 @@ async fn deadlines_count_from_before_the_claim_statement() {
     // Anchored at t0 (just after `started`); anchoring after the statement
     // would add its 4.5 s.
     assert!(
-        poisoned_at >= Duration::from_secs(45) && poisoned_at < Duration::from_secs(47),
+        poisoned_at >= BOOTLOOP_POISON_EARLIEST && poisoned_at < Duration::from_secs(47),
         "poisoned {poisoned_at:?} after the claim started"
     );
 }

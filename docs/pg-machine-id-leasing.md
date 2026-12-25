@@ -312,7 +312,9 @@ COMMIT;
 - **The result row** maps to three outcomes: `machine_id` non-NULL → claimed;
   else `seeded = false` → `PgLeaseError::TableNotSeeded`; else → every machine ID held →
   `PgLeaseError::NoMachineIdAvailable`. (A missing table is a separate
-  relation-does-not-exist database error.)
+  relation-does-not-exist database error.) A claim counts only once its
+  `COMMIT` succeeds: if the `COMMIT` fails, the claim rolled back, and
+  `build()` returns `PgLeaseError::Database` holding nothing.
 - **`clock_timestamp()`, not `NOW()`,** for everything the claim writes and
   samples. `NOW()` is the transaction's start time, which precedes the
   statement by at least one round trip; `clock_timestamp()` is when the

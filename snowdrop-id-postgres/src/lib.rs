@@ -1940,4 +1940,100 @@ mod tests {
         assert_eq!(next.generator.machine_id(), MachineId::new(4).unwrap());
         assert_eq!(next.generator.issued_through(), None);
     }
+
+    // --- PgIdGenerator -----------------------------------------------------------
+
+    /// A `PgIdGenerator` over `shared` that needs no database: its pool never
+    /// connects, and its lease task does nothing.
+    fn generator_over(shared: Arc<LeaseShared>) -> PgIdGenerator {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let lease = PgMachineIdLease {
+            shared,
+            pool,
+            table: qualified(DEFAULT_SCHEMA),
+            task: tokio::spawn(async {}),
+        };
+        let claim = RwLock::new(lease.claim());
+        PgIdGenerator { lease, claim }
+    }
+
+    /// A claim published while `generate()` is under way can fail the call's
+    /// attempt on the superseded claim; the call then retries on the new claim
+    /// and succeeds. After each claim the publisher waits for a call to
+    /// complete, so no call sees more than one claim change, and every call
+    /// succeeds.
+    ///
+    /// The runtime is single-threaded and the test body never yields, so the
+    /// release the lease schedules on drop never runs and nothing connects.
+    #[tokio::test]
+    async fn pg_id_generator_retries_when_the_claim_changes_mid_call() {
+        use std::collections::HashSet;
+        use std::sync::atomic::fence;
+
+        const CLAIMS: u16 = 5_000;
+        let valid_for = Duration::from_secs(60 * 60);
+        let shared = Arc::new(shared_with_claim(None, valid_for));
+        let generator = generator_over(Arc::clone(&shared));
+        let calls = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+
+        let (errors, machine_ids, stalled) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut errors = Vec::new();
+                let mut machine_ids = HashSet::new();
+                while !stop.load(Ordering::Acquire) {
+                    match generator.generate() {
+                        Ok(id) => {
+                            machine_ids.insert(id.machine_id().get());
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                    calls.fetch_add(1, Ordering::Release);
+                    // Pairs with the publisher's fence: a call that starts
+                    // after the publisher read the counter sees every claim
+                    // published before that read.
+                    fence(Ordering::SeqCst);
+                }
+                (errors, machine_ids)
+            });
+
+            // Fresh, unseeded claims, each of a different machine ID from the
+            // one before (the first claim has machine ID 7), so no call waits
+            // for a window.
+            let stalled = (0..CLAIMS).any(|i| {
+                let claim = claim_of(next_claim_number(), 1 + i % 3, None, None);
+                claim.record_expiry(Anchor::now(), valid_for);
+                shared.publish(claim);
+                fence(Ordering::SeqCst);
+                // Any call under way at the publish has completed once the
+                // counter passes this reading.
+                let seen = calls.load(Ordering::Acquire);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while calls.load(Ordering::Acquire) <= seen {
+                    if Instant::now() >= deadline {
+                        return true;
+                    }
+                    std::thread::yield_now();
+                }
+                false
+            });
+            stop.store(true, Ordering::Release);
+            let (errors, machine_ids) = worker.join().unwrap();
+            (errors, machine_ids, stalled)
+        });
+
+        assert!(!stalled, "the generator thread stopped completing calls");
+        assert!(
+            errors.is_empty(),
+            "{} of {} calls failed across {CLAIMS} claim changes, first: {:?}",
+            errors.len(),
+            calls.load(Ordering::Acquire),
+            errors[0]
+        );
+        assert!(
+            machine_ids.len() > 1,
+            "IDs were issued under machine IDs {machine_ids:?} only"
+        );
+    }
 }
